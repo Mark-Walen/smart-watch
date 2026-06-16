@@ -1,0 +1,22 @@
+# Zephyr build output
+build/
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Python
+__pycache__/
+*.pyc
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Firmware binaries (optional, uncomment if you don't want them tracked)
+# *.bin
+# *.hex
+# *.elf

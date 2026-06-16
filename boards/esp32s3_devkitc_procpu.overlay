@@ -1,0 +1,216 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Smart Watch - ESP32-S3 DevKitC
+ *  - LCD: ST7789 (P3) on SPI2 via MIPI-DBI (4-wire)
+ *  - Touch: CST816T on I2C1
+ *  - Mic: INMP441 on I2S0 (RX)
+ *  - Speaker: MAX98357 on I2S1 (TX)
+ *  - microSD: SPI3
+ */
+
+#include <zephyr/dt-bindings/input/input-event-codes.h>
+#include <zephyr/dt-bindings/pinctrl/esp32s3-pinctrl.h>
+#include <zephyr/dt-bindings/display/panel.h>
+
+/ {
+	chosen {
+		zephyr,display = &st7789;
+		zephyr,touch = &cst816t;
+	};
+
+	mipi_dbi_lcd: mipi_dbi {
+		compatible = "zephyr,mipi-dbi-spi";
+		spi-dev = <&spi2>;
+		dc-gpios = <&gpio0 14 GPIO_ACTIVE_HIGH>;   /* DC = GPIO14 */
+		reset-gpios = <&gpio0 13 GPIO_ACTIVE_LOW>; /* RST = GPIO13 */
+		write-only;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		st7789: st7789@0 {
+			compatible = "sitronix,st7789v";
+			mipi-max-frequency = <20000000>;
+			mipi-mode = "MIPI_DBI_MODE_SPI_4WIRE";
+			reg = <0>;
+
+			width = <240>;
+			height = <284>;
+			x-offset = <0>;
+			y-offset = <0>;
+
+			vcom = <0x21>;
+			gctrl = <0x05>;
+			vrhs = <0x15>;
+			vdvs = <0x20>;
+			mdac = <0x00>;
+			gamma = <0x01>;
+			lcm = <0x2c>;
+			pixel-format = <PANEL_PIXEL_FORMAT_RGB_565>;
+			porch-param = [0c 0c 00 33 33];
+			cmd2en-param = [5a 69 02 01];
+			pwctrl1-param = [a4 a1];
+			pvgam-param  = [d0 04 0d 11 13 2b 3f 54 4c 18 0d 0b 1f 23];
+			nvgam-param  = [d0 04 0c 11 13 2c 3f 44 51 2f 1f 1f 20 23];
+			ram-param    = [00 e0];
+			rgb-param    = [40 02 14];
+		};
+	};
+
+	lcd_backlight: lcd-backlight {
+		compatible = "regulator-fixed";
+		regulator-name = "lcd-bl";
+		enable-gpios = <&gpio1 14 GPIO_ACTIVE_HIGH>; /* GPIO46 = gpio1.14 */
+		regulator-boot-on;
+	};
+
+	max98357_sd: max98357-sd {
+		compatible = "regulator-fixed";
+		regulator-name = "max98357-sd";
+		enable-gpios = <&gpio0 6 GPIO_ACTIVE_HIGH>;  /* SD pin (shared) */
+		startup-delay-us = <1000>;
+	};
+
+	max98357_gain: max98357-gain {
+		compatible = "regulator-fixed";
+		regulator-name = "max98357-gain";
+		enable-gpios = <&gpio1 9 GPIO_ACTIVE_HIGH>;  /* GPIO41 = gpio1.9 */
+	};
+};
+
+/* ===== Pin control overrides ===== */
+
+&pinctrl {
+	/* SPI2 (LCD): MOSI=10, SCLK=12 (CS handled as GPIO via cs-gpios) */
+	spim2_default: spim2_default {
+		group1 {
+			pinmux = <SPIM2_SCLK_GPIO12>;
+		};
+		group2 {
+			pinmux = <SPIM2_MOSI_GPIO10>;
+			output-low;
+		};
+	};
+
+	/* SPI3 (microSD): MOSI=35, MISO=37, SCLK=36 */
+	spim3_default: spim3_default {
+		group1 {
+			pinmux = <SPIM3_MISO_GPIO37>,
+				 <SPIM3_SCLK_GPIO36>;
+		};
+		group2 {
+			pinmux = <SPIM3_MOSI_GPIO35>;
+			output-low;
+		};
+	};
+
+	/* I2C1 (touch): SDA=9, SCL=8 */
+	i2c1_default: i2c1_default {
+		group1 {
+			pinmux = <I2C1_SDA_GPIO9>,
+				 <I2C1_SCL_GPIO8>;
+			bias-pull-up;
+			drive-open-drain;
+			output-high;
+		};
+	};
+
+	/* I2S0 RX (INMP441): WS=4, BCK=5, SD-IN=6 */
+	i2s0_default: i2s0_default {
+		group1 {
+			pinmux = <I2S0_O_WS_GPIO4>,
+				 <I2S0_O_BCK_GPIO5>,
+				 <I2S0_I_SD_GPIO6>;
+		};
+	};
+
+	/* I2S1 TX (MAX98357): LRC=16, BCLK=15, DIN=7 */
+	i2s1_default: i2s1_default {
+		group1 {
+			pinmux = <I2S1_O_WS_GPIO16>,
+				 <I2S1_O_BCK_GPIO15>,
+				 <I2S1_O_SD_GPIO7>;
+		};
+	};
+};
+
+/* ===== SPI2: LCD ===== */
+
+&spi2 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+	pinctrl-0 = <&spim2_default>;
+	pinctrl-names = "default";
+	cs-gpios = <&gpio0 11 GPIO_ACTIVE_LOW>; /* CS = GPIO11 */
+};
+
+/* ===== SPI3: microSD ===== */
+
+&spi3 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+	pinctrl-0 = <&spim3_default>;
+	pinctrl-names = "default";
+	cs-gpios = <&gpio1 7 GPIO_ACTIVE_LOW>; /* CS = GPIO39 = gpio1.7 */
+
+	sd0: sdhc@0 {
+		compatible = "zephyr,sdhc-spi-slot";
+		reg = <0>;
+		status = "okay";
+		spi-max-frequency = <24000000>;
+		mmc {
+			compatible = "zephyr,sdmmc-disk";
+			disk-name = "SD";
+			status = "okay";
+		};
+	};
+};
+
+/* ===== I2C1: CST816T touch ===== */
+
+&i2c1 {
+	status = "okay";
+	clock-frequency = <I2C_BITRATE_FAST>;
+	pinctrl-0 = <&i2c1_default>;
+	pinctrl-names = "default";
+
+	cst816t: cst816t@15 {
+		compatible = "hynitron,cst8xx";
+		reg = <0x15>;
+		irq-gpios = <&gpio0 18 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+		rst-gpios = <&gpio0 17 GPIO_ACTIVE_LOW>;
+	};
+};
+
+/* ===== DMA (required by I2S) ===== */
+
+&dma {
+	status = "okay";
+};
+
+/* ===== PSRAM (N16R8 = 8MB Octal PSRAM) ===== */
+
+&psram0 {
+	size = <0x800000>;
+};
+
+/* ===== I2S: mic and speaker ===== */
+
+&i2s0 {
+	status = "okay";
+	pinctrl-0 = <&i2s0_default>;
+	pinctrl-names = "default";
+};
+
+&i2s1 {
+	status = "okay";
+	pinctrl-0 = <&i2s1_default>;
+	pinctrl-names = "default";
+};
+
+/* Disable default I2C0 (we don't use it; pinctrl pins reserved for other uses) */
+&i2c0 {
+	status = "disabled";
+};
