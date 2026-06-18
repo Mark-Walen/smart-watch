@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: Apache-2.0
  *
- * Smart Watch - main entry: LVGL music player demo.
+ * Smart Watch - main entry: LVGL widgets demo.
  */
 
 #include <zephyr/kernel.h>
@@ -27,13 +27,16 @@ int main(void)
 	LOG_INF("Display device ready: %s", display_dev->name);
 
 	display_blanking_off(display_dev);
-	LOG_INF("Display unblanked, launching music demo");
+	LOG_INF("Display unblanked, launching widgets demo");
 
-	lv_demo_music();
+	lv_group_t *group = lv_group_create();
+	lv_group_set_default(group);
+
+	lv_demo_widgets();
 
 	while (1) {
 		uint32_t sleep_ms = lv_task_handler();
-		k_msleep(MIN(sleep_ms, 100));
+		k_msleep(MIN(sleep_ms, 5));
 	}
 
 	return 0;

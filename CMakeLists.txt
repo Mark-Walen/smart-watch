@@ -9,17 +9,32 @@ project(smart_watch)
 
 target_sources(app PRIVATE src/main.c)
 
-# LVGL music demo sources (not compiled by Zephyr's LVGL module)
+# LVGL demo sources are not compiled by Zephyr's LVGL module.
+set(LVGL_DEMO_DIR ${ZEPHYR_LVGL_MODULE_DIR}/demos)
+target_include_directories(app PRIVATE ${LVGL_DEMO_DIR})
+
+if(CONFIG_LV_USE_DEMO_WIDGETS)
+  target_sources(app PRIVATE
+    ${LVGL_DEMO_DIR}/lv_demos.c
+    ${LVGL_DEMO_DIR}/widgets/lv_demo_widgets.c
+    ${LVGL_DEMO_DIR}/widgets/lv_demo_widgets_analytics.c
+    ${LVGL_DEMO_DIR}/widgets/lv_demo_widgets_components.c
+    ${LVGL_DEMO_DIR}/widgets/lv_demo_widgets_profile.c
+    ${LVGL_DEMO_DIR}/widgets/lv_demo_widgets_shop.c
+    ${LVGL_DEMO_DIR}/widgets/assets/img_clothes.c
+    ${LVGL_DEMO_DIR}/widgets/assets/img_demo_widgets_avatar.c
+    ${LVGL_DEMO_DIR}/widgets/assets/img_demo_widgets_needle.c
+    ${LVGL_DEMO_DIR}/widgets/assets/img_lvgl_logo.c
+  )
+endif()
+
 if(CONFIG_LV_USE_DEMO_MUSIC)
-  set(LVGL_DEMO_DIR ${ZEPHYR_LVGL_MODULE_DIR}/demos)
-  target_include_directories(app PRIVATE ${LVGL_DEMO_DIR})
   target_sources(app PRIVATE
     ${LVGL_DEMO_DIR}/lv_demos.c
     ${LVGL_DEMO_DIR}/music/lv_demo_music.c
     ${LVGL_DEMO_DIR}/music/lv_demo_music_main.c
     ${LVGL_DEMO_DIR}/music/lv_demo_music_list.c
   )
-  # Demo image assets (small variant for 240x284 display)
   if(CONFIG_LV_DEMO_MUSIC_LARGE)
     file(GLOB MUSIC_ASSETS ${LVGL_DEMO_DIR}/music/assets/*_large.c)
   else()

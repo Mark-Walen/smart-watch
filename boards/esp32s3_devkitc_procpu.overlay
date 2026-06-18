@@ -19,6 +19,13 @@
 		zephyr,touch = &cst816t;
 	};
 
+	lvgl_pointer {
+		compatible = "zephyr,lvgl-pointer-input";
+		input = <&cst816t>;
+		display = <&st7789>;
+		invert-y;
+	};
+
 	mipi_dbi_lcd: mipi_dbi {
 		compatible = "zephyr,mipi-dbi-spi";
 		spi-dev = <&spi2>;
