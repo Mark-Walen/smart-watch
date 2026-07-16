@@ -88,13 +88,14 @@
 /* ===== Pin control overrides ===== */
 
 &pinctrl {
-	/* SPI2 (LCD): MOSI=10, SCLK=12 (CS handled as GPIO via cs-gpios) */
+	/* SPI2 (LCD): MOSI=10, SCLK=12, CS=11 (hardware CS0 via pinctrl) */
 	spim2_default: spim2_default {
 		group1 {
-			pinmux = <SPIM2_SCLK_GPIO12>;
+			pinmux = <SPIM2_SCLK_GPIO12>,
+				 <SPIM2_CSEL_GPIO10>;
 		};
 		group2 {
-			pinmux = <SPIM2_MOSI_GPIO10>;
+			pinmux = <SPIM2_MOSI_GPIO11>;
 			output-low;
 		};
 	};
@@ -149,7 +150,7 @@
 	status = "okay";
 	pinctrl-0 = <&spim2_default>;
 	pinctrl-names = "default";
-	cs-gpios = <&gpio0 11 GPIO_ACTIVE_LOW>; /* CS = GPIO11 */
+	/* CS = GPIO11, hardware CS0 (routed via SPIM2_CSEL_GPIO11 in pinctrl) */
 };
 
 /* ===== SPI3: microSD ===== */

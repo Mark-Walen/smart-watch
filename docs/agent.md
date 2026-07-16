@@ -88,10 +88,43 @@ In `boards/esp32s3_devkitc_procpu.overlay`:
 
 ## Current app
 
-`src/main.c` launches `lv_demo_music()`. The Zephyr LVGL module does not
-build the demos by default, so demo sources + image assets are listed
-explicitly in `CMakeLists.txt`. Use the small (272-px) asset variants —
-`*_large.c` files are excluded.
+`src/main.c` currently launches `lv_demo_widgets()` (the `lv_demo_music()`
+mention was stale). The Zephyr LVGL module does not build the demos by
+default, so demo sources + image assets are listed explicitly in
+`CMakeLists.txt`. Use the small (272-px) asset variants — `*_large.c` files
+are excluded.
+
+## Hazel Watch framework (in design)
+
+The project is moving from LVGL demos to a watchOS-style app framework
+called **Hazel**, with a Music app as the first product. Design docs live in
+`docs/hazel-watch/` — read them before touching app/lifecycle code:
+
+- `docs/hazel-watch/app-lifecycle.md` — 5-state app lifecycle (NOT_RUNNING,
+  INACTIVE, ACTIVE, BACKGROUND, SUSPENDED), delegate callbacks, AppManager,
+  services, LVGL mapping.
+- `docs/hazel-watch/music-app-design.md` — Music app screens, data model,
+  navigation, lifecycle mapping.
+- `docs/hazel-watch/ui-framework.md` — SwiftUI-inspired UI framework design:
+  why we chose a thin C runtime over a Python DSL for Phase 1, how
+  `lv_subject_t` / `lv_observer` / `lv_*_bind_*()` (LVGL 9.6) feed into
+  Hazel's `hazel_view` + `hazel_binding` + `hazel_components` + `hazel_nav`.
+
+Locked product decisions (do not re-debate):
+
+1. **HOME input.** A physical HOME button **will** ship on final hardware.
+   Until then, use a **bottom-edge swipe-up gesture** (iPhone-style) as
+   HOME. `hazel_input` treats both identically — swapping later is a
+   driver-only change.
+2. **Audio format.** Phase 1 is **WAV only** (16-bit PCM, 44.1 kHz, stereo
+   downmixed to mono for MAX98357). No MP3/FLAC decoder on ESP32-S3; a
+   better watch SoC may be explored later. Keep `hazel_audio` format-agnostic.
+3. **AOD / INACTIVE render.** Frontmost app renders a **dimmed snapshot**
+   while INACTIVE (AOD surrogate) — do not blank. Snapshot: static art +
+   title/artist + slow (≤ 0.25 Hz) progress tick; no anims, no input.
+4. **Suspend-while-playing.** The Music app is **pinned resident** while
+   `hazel_audio` is actively playing (BACKGROUND ok, SUSPENDED never). It
+   becomes SUSPEND-eligible only after a real stop (pause is not enough).
 
 ## Diagnostics shortcuts
 

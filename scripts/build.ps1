@@ -5,7 +5,7 @@
 
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
-    west build -b esp32s3_devkitc/esp32s3/procpu --pristine
+    west build -b esp32s3_devkitc/esp32s3/procpu
 } finally {
     Pop-Location
 }

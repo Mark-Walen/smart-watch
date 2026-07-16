@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "WebSearch",
+      "WebFetch(domain:docs.lvgl.io)",
+      "WebFetch(domain:lvgl.io)"
+    ]
+  }
+}
