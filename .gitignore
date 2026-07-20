@@ -1,5 +1,10 @@
 # Zephyr build output
 build/
+build-*/
+build_*
+
+# Hazel PC sim build output (exe + copied SDL2.dll)
+hazel/sim/bin/
 
 # IDE / editor
 .vscode/

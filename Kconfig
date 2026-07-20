@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Hazel Watch app Kconfig. Sources the Hazel library config.
+
+mainmenu "Hazel Watch Configuration"
+
+rsource "hazel/zephyr/Kconfig"
+
+source "Kconfig.zephyr"

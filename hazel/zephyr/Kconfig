@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Hazel UI framework Kconfig (Zephyr backend).
+
+menuconfig HAZEL
+	bool "Hazel UI framework"
+	default y
+	help
+	  SwiftUI-inspired UI framework on top of LVGL. Provides the app
+	  lifecycle (AppManager), view/components, and binding. See
+	  docs/hazel-watch/ui-framework-v1.1.md.
+
+if HAZEL
+
+config HAZEL_NAV_MAX
+	int "Max app navigation stack depth"
+	default 8
+	help
+	  Maximum number of apps on the navigation stack. hazel_open() pushes
+	  beyond this fails with -ENOMEM. See hazel_conf.h (HAZEL_NAV_MAX) for
+	  the non-Kconfig (PC sim) equivalent.
+
+endif # HAZEL
