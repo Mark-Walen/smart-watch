@@ -56,6 +56,7 @@ endif()
 option(HAZEL_BUILD_SIM   "Build the hazel PC simulator (SDL2 + LVGL)" OFF)
 option(HAZEL_BUILD_TESTS "Build hazel unit tests" OFF)
 option(HAZEL_BUILD_LIB   "Build distributable hazel static library (libhazel.a)" OFF)
+option(HAZEL_BUILD_WASM  "Build hazel WASM external-app PoC (needs deps/wasm3 + wabt)" OFF)
 option(Hazel_USE_LVGL "Enable LVGL support" ON)
 
 # When ON (e.g. Zephyr), config comes from Kconfig (CONFIG_HAZEL_* in

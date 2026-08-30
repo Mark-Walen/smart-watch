@@ -1,0 +1,23 @@
+diff --git a/drivers/spi/spi_sf32lb.c b/drivers/spi/spi_sf32lb.c
+index 4fdd0122fb2..cc0a6ca997b 100644
+--- a/drivers/spi/spi_sf32lb.c
++++ b/drivers/spi/spi_sf32lb.c
+@@ -182,13 +182,11 @@ static int spi_sf32lb_configure(const struct device *dev, const struct spi_config
+ 		top_ctrl &= ~SPI_TOP_CTRL_TTE;
+ 	}
+ 
+-	if (config->operation & SPI_HOLD_ON_CS) {
+-		return -ENOTSUP;
+-	}
+-
+-	if (config->operation & SPI_LOCK_ON) {
+-		return -ENOTSUP;
+-	}
++	/* SPI_HOLD_ON_CS and SPI_LOCK_ON are implemented by spi_context.  The
++	 * SDHC SPI stack requires both flags so a command, response and data
++	 * phase remain one transaction.  They do not require SF32LB register
++	 * programming and must not be rejected here.
++	 */
+ 
+ 	sys_clear_bit(cfg->base + SPI_TOP_CTRL, SPI_TOP_CTRL_SSE_Pos);
+ 

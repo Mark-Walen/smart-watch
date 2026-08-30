@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000005 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Mon, 24 Aug 2026 00:00:00 +0800
+Subject: [PATCH] sd: retry transient CMD0 failures during card probe
+
+Some SPI cards do not answer the first CMD0 after the initial clock train but
+answer the immediately following probe.  Treat timeout and I/O failures as a
+retryable probe result so they are not misclassified as legacy cards before
+CMD8 is attempted.
+---
+ subsys/sd/sd.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/subsys/sd/sd.c b/subsys/sd/sd.c
+index 9b62d7da99..6b792a9f65 100644
+--- a/subsys/sd/sd.c
++++ b/subsys/sd/sd.c
+@@ -47,7 +47,13 @@ static int sd_send_interface_condition(struct sd_card *card)
+ 	ret = sd_idle(card);
+ 	if (ret) {
+ 		LOG_ERR("Card error on CMD0");
+-		return ret;
++		if (ret == -ETIMEDOUT || ret == -EIO) {
++			/* A small number of SPI cards only respond to the second
++			 * reset command after the initial 74-clock wake-up train.
++			 */
++			return SD_RETRY;
++		}
++		return ret;
+ 	}
+ 
+ 	/* Query voltage with CMD 8 */
+-- 
+2.50.1.windows.1

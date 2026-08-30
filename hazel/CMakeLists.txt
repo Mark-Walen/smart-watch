@@ -66,3 +66,8 @@ add_subdirectory(sim)    # hazel_sim (sim backend + hazel_sim_main launcher)
 
 # ---- tests ----
 add_subdirectory(tests)
+
+# ---- WASM external-app PoC (needs deps/wasm3 + wabt; enable w/ -DHAZEL_BUILD_WASM=ON) ----
+if(HAZEL_BUILD_WASM)
+    add_subdirectory(wasm)
+endif()

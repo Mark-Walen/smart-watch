@@ -1,0 +1,44 @@
+diff --git a/drivers/sdhc/sdhc_spi.c b/drivers/sdhc/sdhc_spi.c
+index 822478482f4..9b65f9ad065 100644
+--- a/drivers/sdhc/sdhc_spi.c
++++ b/drivers/sdhc/sdhc_spi.c
+@@ -150,6 +150,8 @@ static int sdhc_spi_init_card(const struct device *dev)
+ 	const struct sdhc_spi_config *config = dev->config;
+ 	struct sdhc_spi_data *data = dev->data;
+ 	struct spi_config *spi_cfg = data->spi_cfg;
++	struct spi_cs_control saved_cs;
++	bool gpio_cs = spi_cs_is_gpio(spi_cfg);
+ 	int ret, ret2;
+ 
+ 	if (spi_cfg->frequency == 0) {
+@@ -162,13 +164,27 @@ static int sdhc_spi_init_card(const struct device *dev)
+ 		return -EIO;
+ 	}
+ 
+-	/* the initial 74 clocks must be sent while CS is high */
+-	spi_cfg->operation |= SPI_CS_ACTIVE_HIGH;
++	/* The initial 74 clocks must be sent while CS is high.  Operation flags
++	 * cannot invert a GPIO-backed CS because spi_context_cs_control() uses
++	 * the GPIO devicetree polarity.  Drive that GPIO inactive and temporarily
++	 * detach it so the clock-only transfer cannot assert the card.
++	 */
++	if (gpio_cs) {
++		saved_cs = spi_cfg->cs;
++		(void)gpio_pin_set_dt(&spi_cfg->cs.gpio, 0);
++		memset(&spi_cfg->cs, 0, sizeof(spi_cfg->cs));
++	} else {
++		spi_cfg->operation |= SPI_CS_ACTIVE_HIGH;
++	}
+ 	ret = sdhc_spi_rx(config->spi_dev, spi_cfg, data->scratch, 10);
+ 
+ 	/* Release lock on SPI bus */
++	if (gpio_cs) {
++		spi_cfg->cs = saved_cs;
++	} else {
++		spi_cfg->operation &= ~SPI_CS_ACTIVE_HIGH;
++	}
+ 	ret2 = spi_release(config->spi_dev, spi_cfg);
+-	spi_cfg->operation &= ~SPI_CS_ACTIVE_HIGH;
+ 
+ 	/* Release request for SPI bus to be active */
+ 	(void)pm_device_runtime_put(config->spi_dev);

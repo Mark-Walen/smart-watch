@@ -1,0 +1,69 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+#include <zephyr/dt-bindings/pinctrl/sf32lb52x-pinctrl.h>
+
+&pinctrl {
+	lcdc1_qspi_default: lcdc1_qspi_default {
+		group1 {
+			pinmux = <PA00_LCDC1_SPI_RSTB>, <PA03_LCDC1_SPI_CS>,
+				 <PA04_LCDC1_SPI_CLK>, <PA05_LCDC1_SPI_DIO0>,
+				 <PA06_LCDC1_SPI_DIO1>, <PA07_LCDC1_SPI_DIO2>,
+				 <PA08_LCDC1_SPI_DIO3>;
+		};
+
+		group2 {
+			pinmux = <PA02_LCDC1_SPI_TE>;
+			input-enable;
+		};
+	};
+
+	i2c1_touch_default: i2c1_touch_default {
+		group1 {
+			pinmux = <PA11_I2C1_SDA>, <PA20_I2C1_SCL>;
+			input-enable;
+		};
+	};
+
+	spi2_sd_default: spi2_sd_default {
+		group1 {
+			pinmux = <PA37_SPI2_DIO>, <PA39_SPI2_CLK>;
+		};
+
+		group2 {
+			pinmux = <PA38_SPI2_DI>;
+			input-enable;
+			/* SD DAT0/MISO is released by the card between responses. */
+			bias-pull-up;
+		};
+
+		group3 {
+			pinmux = <PA40_GPIO>, <PA42_GPIO>;
+		};
+	};
+
+	usart1_default: usart1_default {
+		group1 {
+			pinmux = <PA19_USART1_TXD>;
+		};
+
+		group2 {
+			pinmux = <PA18_USART1_RXD>;
+			input-enable;
+			bias-pull-up;
+		};
+	};
+
+	i2c3_default: i2c3_default {
+		group1 {
+			pinmux = <PA43_I2C3_SDA>, <PA44_I2C3_SCL>;
+			input-enable;
+			bias-pull-up;
+		};
+	};
+
+	gptim2_pwm_default: gptim2_pwm_default {
+		group1 {
+			pinmux = <PA41_GPTIM2_CH1>;
+		};
+	};
+};

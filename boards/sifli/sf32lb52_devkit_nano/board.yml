@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+
+board:
+  name: sf32lb52_devkit_nano
+  full_name: SF32LB52-DevKit-Nano (SF32LB52J)
+  vendor: sifli
+  socs:
+    - name: sf32lb52jud6

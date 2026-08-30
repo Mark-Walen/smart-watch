@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+
+description: OSPTEK AM213Q410502LK 410x502 AMOLED panel with CO5300 QSPI controller
+
+compatible: "osptek,am213q410502lk"
+
+include:
+  - display-controller.yaml
+  - pinctrl-device.yaml
+
+properties:
+  pinctrl-0:
+    required: true
+
+  pinctrl-names:
+    required: true
+

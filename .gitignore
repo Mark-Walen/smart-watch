@@ -6,12 +6,24 @@ build_*
 # Hazel PC sim build output (exe + copied SDL2.dll)
 hazel/sim/bin/
 
+# Downloaded third-party deps (wasm3 for the WASM PoC; fetched on demand)
+deps/
+
 # IDE / editor
 .vscode/
 .idea/
+.claude/settings.local.json
 *.swp
 *.swo
 *~
+
+# Local Zephyr / Python environments
+.west/
+.venv/
+
+# Generated build metadata
+compile_commands.json
+.sconsign.dblite
 
 # Python
 __pycache__/
