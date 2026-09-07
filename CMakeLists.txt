@@ -26,14 +26,13 @@ if(CONFIG_BOARD_SF32LB52_DEVKIT_NANO)
     src/modules/audio_session.c
     src/modules/buttons.c
     src/modules/bond_store.c
+    src/modules/bringup.c
     src/modules/haptics.c
     src/modules/imu.c
     src/modules/light.c
     src/modules/magnetometer.c
     src/modules/network.c
-    src/modules/recorder.c
     src/modules/speaker.c
-    src/modules/storage.c
   )
 endif()
 

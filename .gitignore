@@ -20,6 +20,9 @@ deps/
 # Local Zephyr / Python environments
 .west/
 .venv/
+.tmp/
+tmp/
+recordings/
 
 # Generated build metadata
 compile_commands.json

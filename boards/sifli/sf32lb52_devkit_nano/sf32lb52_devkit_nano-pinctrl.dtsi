@@ -24,6 +24,13 @@
 		};
 	};
 
+	i2c2_max30102_default: i2c2_max30102_default {
+		group1 {
+			pinmux = <PA28_I2C2_SDA>, <PA29_I2C2_SCL>;
+			input-enable;
+		};
+	};
+
 	spi2_sd_default: spi2_sd_default {
 		group1 {
 			pinmux = <PA37_SPI2_DIO>, <PA39_SPI2_CLK>;

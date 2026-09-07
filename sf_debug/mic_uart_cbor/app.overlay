@@ -1,0 +1,33 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+/*
+ * Temporary microphone-test protocol UART routing:
+ *   USART1 TX -> PA19, RX <- PA18: keep the board console on CH340
+ *   USART2 TX -> PA24, RX <- PA36: binary microphone protocol on CH343
+ */
+&pinctrl {
+	mic_uart_usart2_default: mic_uart_usart2_default {
+		group1 {
+			pinmux = <PA24_USART2_TXD>;
+		};
+
+		group2 {
+			pinmux = <PA36_USART2_RXD>;
+			input-enable;
+			bias-pull-up;
+		};
+	};
+};
+
+&usart2 {
+	status = "okay";
+	current-speed = <1000000>;
+	pinctrl-0 = <&mic_uart_usart2_default>;
+	pinctrl-names = "default";
+};
+
+/ {
+	aliases {
+		mic-uart = &usart2;
+	};
+};

@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <string.h>
 #include <zephyr/audio/codec.h>
+#include <zephyr/cache.h>
 #include <zephyr/device.h>
 #include <zephyr/fs/fs.h>
 #include <zephyr/kernel.h>
@@ -97,6 +98,7 @@ static void rx_done(const struct device *dev, uint8_t *buffer, uint32_t length, 
 
 	ARG_UNUSED(dev);
 	ARG_UNUSED(user_data);
+	(void)sys_cache_data_invd_range(buffer, length);
 	if (!atomic_get(&recording_requested) || length > PCM_BLOCK_SIZE ||
 	    k_mem_slab_alloc(&pcm_slab, (void **)&block, K_NO_WAIT) != 0) {
 		if (k_mutex_lock(&recorder_status_lock, K_NO_WAIT) == 0) {
@@ -227,7 +229,7 @@ int watch_recorder_init(void)
 		set_state(WATCH_RECORDER_UNAVAILABLE, -ENODEV);
 		return -ENODEV;
 	}
-	ret = device_init(codec);
+	ret = device_is_ready(codec) ? 0 : device_init(codec);
 	if (ret == 0) {
 		ret = audio_codec_configure(codec, &config);
 	}

@@ -1,0 +1,3 @@
+# Kconfig root for the standalone SiFli HAL AMOLED diagnostic.
+source "$SIFLI_SDK/Kconfig.v2"
+rsource "Kconfig.proj"

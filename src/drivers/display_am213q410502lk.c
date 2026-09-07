@@ -6,6 +6,8 @@
 
 #define DT_DRV_COMPAT osptek_am213q410502lk
 
+#include <errno.h>
+#include <string.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/clock_control/sf32lb.h>
 #include <zephyr/drivers/display.h>

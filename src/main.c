@@ -3,15 +3,14 @@
 #include <zephyr/logging/log.h>
 
 #if defined(CONFIG_BOARD_SF32LB52_DEVKIT_NANO)
-#include <watch/aec.h>
+#include <watch/bringup.h>
 #include <watch/buttons.h>
 #include <watch/haptics.h>
 #include <watch/imu.h>
 #include <watch/light.h>
 #include <watch/magnetometer.h>
 #include <watch/network.h>
-#include <watch/recorder.h>
-#include <watch/storage.h>
+#include <watch/speaker.h>
 #endif
 
 #if defined(CONFIG_HAZEL)
@@ -25,20 +24,16 @@ LOG_MODULE_REGISTER(smart_watch, LOG_LEVEL_INF);
 #if defined(CONFIG_BOARD_SF32LB52_DEVKIT_NANO)
 static void watch_platform_init(void)
 {
-	int aec_ret = watch_aec_init();
 	int haptic_ret = watch_haptics_init();
-	int storage_ret = watch_storage_init();
-	int storage_test_ret = storage_ret == 0 ? watch_storage_self_test() : storage_ret;
 	int imu_ret = watch_imu_init();
 	int mag_ret = watch_magnetometer_init();
-	int light_ret = watch_light_init();
-	int recorder_ret = storage_test_ret == 0 ? watch_recorder_init() : storage_test_ret;
+	int bringup_ret = watch_bringup_init();
 	int buttons_ret = watch_buttons_init();
+	int speaker_ret = watch_speaker_init();
 	int network_ret = watch_network_init();
 
-	LOG_INF("Module ABI ready: aec=%d haptic=%d sd=%d test=%d imu=%d mag=%d light=%d mic=%d key=%d network=%d",
-		aec_ret, haptic_ret, storage_ret, storage_test_ret, imu_ret, mag_ret, light_ret,
-		recorder_ret, buttons_ret, network_ret);
+	LOG_INF("New-board bring-up: haptic=%d imu=%d mag=%d max30102_amoled=%d key=%d speaker=%d network=%d light=SKIPPED sd=SKIPPED",
+		haptic_ret, imu_ret, mag_ret, bringup_ret, buttons_ret, speaker_ret, network_ret);
 }
 #endif
 

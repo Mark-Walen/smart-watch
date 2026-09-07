@@ -1,0 +1,22 @@
+mainmenu "SF32 microphone PAN diagnostic"
+
+source "Kconfig.zephyr"
+
+config MIC_PAN_SERVER_IPV4
+	string "PC backend IPv4 address"
+	default "192.168.43.82"
+	help
+	  IPv4 address of the PC running scripts/mic_pan_backend.py. The phone is
+	  the Bluetooth NAP; the PC is reached through the phone's routed hotspot.
+
+config MIC_PAN_SERVER_PORT
+	int "PC backend TCP port"
+	range 1 65535
+	default 8765
+
+config MIC_PAN_DEVICE_TOKEN
+	string "Backend device authentication token"
+	default ""
+	help
+	  Pre-shared token sent in the first CBOR frame after TCP connect. Set it
+	  from a local overlay config; do not commit a production token.

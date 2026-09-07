@@ -1,0 +1,16 @@
+[Unit]
+Description=SF32 watch microphone PAN backend
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/smart-watch-backend
+EnvironmentFile=%h/smart-watch-backend/backend.env
+ExecStart=%h/smart-watch-backend/.venv/bin/python %h/smart-watch-backend/mic_pan_fastapi.py --http-bind 127.0.0.1 --http-port 8000 --tcp-bind 0.0.0.0 --tcp-port 8765
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

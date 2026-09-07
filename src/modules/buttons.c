@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <watch/buttons.h>
-#include <watch/recorder.h>
+#include <watch/bringup.h>
+#include <watch/speaker.h>
 
 #include <zephyr/device.h>
 #include <zephyr/input/input.h>
@@ -11,28 +12,48 @@
 LOG_MODULE_REGISTER(watch_buttons, LOG_LEVEL_INF);
 static int64_t key1_pressed_ms;
 static bool key1_pressed;
+static int64_t key2_pressed_ms;
+static bool key2_pressed;
 
 static void button_event(struct input_event *event, void *user_data)
 {
 	ARG_UNUSED(user_data);
-	if (event->type != INPUT_EV_KEY || event->code != INPUT_KEY_1) {
+	if (event->type != INPUT_EV_KEY ||
+	    (event->code != INPUT_KEY_1 && event->code != INPUT_KEY_2)) {
 		return;
 	}
 	if (event->value != 0) {
-		key1_pressed_ms = k_uptime_get();
-		key1_pressed = true;
+		if (event->code == INPUT_KEY_1) {
+			key1_pressed_ms = k_uptime_get();
+			key1_pressed = true;
+		} else {
+			key2_pressed_ms = k_uptime_get();
+			key2_pressed = true;
+		}
 		return;
 	}
-	if (!key1_pressed) {
-		return;
-	}
-	key1_pressed = false;
-	/* A short release toggles recording. The board's independent 10-second
-	 * reset path remains available and a long release is not treated as a tap.
-	 */
-	if (k_uptime_get() - key1_pressed_ms < 10000) {
-		int ret = watch_recorder_toggle();
-		LOG_INF("KEY1 recording toggle requested (%d)", ret);
+
+	if (event->code == INPUT_KEY_1) {
+		if (!key1_pressed) {
+			return;
+		}
+		key1_pressed = false;
+		/* The board's independent 10-second reset path remains available and
+		 * a long release is not treated as a tap.
+		 */
+		if (k_uptime_get() - key1_pressed_ms < 10000) {
+			int ret = watch_bringup_sensor_snapshot();
+			LOG_INF("KEY1 sensor snapshot requested (%d)", ret);
+		}
+	} else {
+		if (!key2_pressed) {
+			return;
+		}
+		key2_pressed = false;
+		if (k_uptime_get() - key2_pressed_ms < 10000) {
+			int ret = watch_speaker_request_next_diagnostic();
+			LOG_INF("KEY2 speaker diagnostic requested (%d)", ret);
+		}
 	}
 }
 

@@ -24,6 +24,8 @@
 		zephyr,shell-uart = &usart1;
 		zephyr,entropy = &trng;
 		zephyr,bt-hci = &mailbox;
+		zephyr,display = &amoled;
+		zephyr,touch = &touch;
 	};
 
 	vibrator_pwms: vibrator-pwms {
@@ -214,21 +216,20 @@
 };
 
 &lcdc {
-	/* The current prototype has no AMOLED module fitted. */
-	status = "disabled";
+	status = "okay";
 
 	amoled: display {
 		compatible = "osptek,am213q410502lk";
 		width = <410>;
 		height = <502>;
+		zephyr,deferred-init;
 		pinctrl-0 = <&lcdc1_qspi_default>;
 		pinctrl-names = "default";
 	};
 };
 
 &i2c1 {
-	/* CST820 is part of the absent AMOLED module on this prototype. */
-	status = "disabled";
+	status = "okay";
 	clock-frequency = <I2C_BITRATE_FAST>;
 	pinctrl-0 = <&i2c1_touch_default>;
 	pinctrl-names = "default";
@@ -236,13 +237,22 @@
 	touch: touchscreen@15 {
 		compatible = "hynitron,cst8xx";
 		reg = <0x15>;
+		zephyr,deferred-init;
 		irq-gpios = <&gpioa_00_31 9 GPIO_ACTIVE_LOW>;
 		rst-gpios = <&gpioa_00_31 10 GPIO_ACTIVE_LOW>;
 	};
 };
 
-&spi2 {
+&i2c2 {
 	status = "okay";
+	clock-frequency = <I2C_BITRATE_STANDARD>;
+	pinctrl-0 = <&i2c2_max30102_default>;
+	pinctrl-names = "default";
+};
+
+&spi2 {
+	/* SD bring-up is intentionally paused for the new board test. */
+	status = "disabled";
 	pinctrl-0 = <&spi2_sd_default>;
 	pinctrl-names = "default";
 	cs-gpios = <&gpioa_32_44 8 GPIO_ACTIVE_LOW>;
