@@ -7,7 +7,9 @@ import argparse
 import asyncio
 import binascii
 import contextlib
+import ctypes
 import hmac
+import math
 import os
 import struct
 import time
@@ -15,7 +17,7 @@ import wave
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import cbor2
 import uvicorn
@@ -69,6 +71,134 @@ class ImaAdpcmDecoder:
         return bytes(pcm)
 
 
+class ImaAdpcmEncoder:
+    def __init__(self) -> None:
+        self.predictor = 0
+        self.index = 0
+
+    def _encode_sample(self, sample: int) -> int:
+        step = IMA_STEP_TABLE[self.index]
+        difference = sample - self.predictor
+        code = 0
+        if difference < 0:
+            code = 8
+            difference = -difference
+        delta = step >> 3
+        if difference >= step:
+            code |= 4
+            difference -= step
+            delta += step
+        step >>= 1
+        if difference >= step:
+            code |= 2
+            difference -= step
+            delta += step
+        step >>= 1
+        if difference >= step:
+            code |= 1
+            delta += step
+        self.predictor += -delta if code & 8 else delta
+        self.predictor = max(-32768, min(32767, self.predictor))
+        self.index = max(0, min(88, self.index + IMA_INDEX_TABLE[code]))
+        return code
+
+    def encode(self, pcm: bytes) -> bytes:
+        if len(pcm) % 4:
+            raise ValueError("IMA-ADPCM input must contain an even number of samples")
+        encoded = bytearray(len(pcm) // 4)
+        for output_index, offset in enumerate(range(0, len(pcm), 4)):
+            first, second = struct.unpack_from("<hh", pcm, offset)
+            encoded[output_index] = self._encode_sample(first) | (
+                self._encode_sample(second) << 4
+            )
+        return bytes(encoded)
+
+
+class OpusEncoder:
+    """Small ctypes wrapper around libopus for 16 kHz mono 20 ms packets."""
+
+    FRAME_SAMPLES = 320
+    MAX_PACKET_BYTES = 1_275
+    OPUS_APPLICATION_VOIP = 2_048
+    OPUS_SET_BITRATE_REQUEST = 4_002
+    OPUS_SET_VBR_REQUEST = 4_006
+    OPUS_SET_COMPLEXITY_REQUEST = 4_010
+
+    def __init__(self, bitrate: int = 16_000) -> None:
+        configured = os.environ.get("OPUS_LIBRARY_PATH")
+        library_path = configured or str(Path(__file__).with_name("libopus.so"))
+        try:
+            self.library = ctypes.CDLL(library_path)
+        except OSError as error:
+            raise RuntimeError(
+                f"Opus encoder library is unavailable at {library_path}"
+            ) from error
+
+        self.library.opus_encoder_create.argtypes = (
+            ctypes.c_int32,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int),
+        )
+        self.library.opus_encoder_create.restype = ctypes.c_void_p
+        self.library.opus_encode.argtypes = (
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int16),
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_ubyte),
+            ctypes.c_int32,
+        )
+        self.library.opus_encode.restype = ctypes.c_int32
+        self.library.opus_encoder_destroy.argtypes = (ctypes.c_void_p,)
+        self.library.opus_encoder_ctl.argtypes = (ctypes.c_void_p, ctypes.c_int)
+        self.library.opus_encoder_ctl.restype = ctypes.c_int
+
+        error_code = ctypes.c_int()
+        self.state = self.library.opus_encoder_create(
+            SAMPLE_RATE_HZ, 1, self.OPUS_APPLICATION_VOIP, ctypes.byref(error_code)
+        )
+        if not self.state or error_code.value != 0:
+            raise RuntimeError(f"opus_encoder_create failed: {error_code.value}")
+        for request, value in (
+            (self.OPUS_SET_BITRATE_REQUEST, bitrate),
+            (self.OPUS_SET_VBR_REQUEST, 1),
+            (self.OPUS_SET_COMPLEXITY_REQUEST, 3),
+        ):
+            result = self.library.opus_encoder_ctl(self.state, request, value)
+            if result != 0:
+                self.close()
+                raise RuntimeError(f"opus_encoder_ctl({request}) failed: {result}")
+
+    def close(self) -> None:
+        if getattr(self, "state", None):
+            self.library.opus_encoder_destroy(self.state)
+            self.state = None
+
+    def encode(self, pcm: bytes) -> list[bytes]:
+        frame_bytes = self.FRAME_SAMPLES * 2
+        if len(pcm) == 0 or len(pcm) % frame_bytes:
+            raise ValueError("Opus input must contain complete 20 ms frames")
+        packets: list[bytes] = []
+        output = (ctypes.c_ubyte * self.MAX_PACKET_BYTES)()
+        for offset in range(0, len(pcm), frame_bytes):
+            frame = (ctypes.c_int16 * self.FRAME_SAMPLES).from_buffer_copy(
+                pcm[offset : offset + frame_bytes]
+            )
+            length = self.library.opus_encode(
+                self.state, frame, self.FRAME_SAMPLES, output, len(output)
+            )
+            if length <= 0:
+                raise RuntimeError(f"opus_encode failed: {length}")
+            packets.append(bytes(output[:length]))
+        return packets
+
+    def __enter__(self) -> OpusEncoder:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
 async def send_frame(writer: asyncio.StreamWriter, message: dict[str, Any]) -> None:
     payload = cbor2.dumps(message)
     writer.write(struct.pack(">I", len(payload)) + payload)
@@ -88,6 +218,14 @@ async def read_frame(reader: asyncio.StreamReader) -> dict[str, Any]:
 class RecordRequest(BaseModel):
     duration_ms: int = Field(default=5_000, ge=100, le=60_000)
     stream: bool = False
+    button_trigger: bool = False
+
+
+class SpeakerToneRequest(BaseModel):
+    duration_ms: int = Field(default=3_000, ge=100, le=10_000, multiple_of=20)
+    frequency_hz: int = Field(default=1_000, ge=100, le=4_000)
+    amplitude_percent: int = Field(default=35, ge=1, le=80)
+    encoding: Literal["opus", "ima_adpcm"] = "opus"
 
 
 @dataclass
@@ -95,6 +233,7 @@ class DeviceSession:
     reader: asyncio.StreamReader
     writer: asyncio.StreamWriter
     peer: str
+    aecm_ready: bool = False
     connected_at: float = field(default_factory=time.time)
     capture_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     closed: asyncio.Event = field(default_factory=asyncio.Event)
@@ -120,10 +259,21 @@ class DeviceHub:
         session = self._session
         return session if session is not None and not session.closed.is_set() else None
 
-    async def attach(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> DeviceSession:
+    async def attach(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        aecm_ready: bool,
+    ) -> DeviceSession:
         peer_info = writer.get_extra_info("peername")
         peer = str(peer_info)
-        session = DeviceSession(reader=reader, writer=writer, peer=peer)
+        session = DeviceSession(
+            reader=reader,
+            writer=writer,
+            peer=peer,
+            aecm_ready=aecm_ready,
+        )
         async with self._session_lock:
             previous = self._session
             self._session = session
@@ -151,7 +301,7 @@ class DeviceHub:
             wire_data = bytearray()
             next_offset = 0
             final: dict[str, Any] | None = None
-            decoder = ImaAdpcmDecoder() if request.stream else None
+            decoder = ImaAdpcmDecoder()
             try:
                 await send_frame(
                     session.writer,
@@ -160,11 +310,15 @@ class DeviceHub:
                         "id": request_id,
                         "op": "mic.start",
                         "duration_ms": request.duration_ms,
-                        "stream": request.stream,
+                        # Capture is always streamed from the watch. Keep the
+                        # public request field for backward-compatible clients.
+                        "stream": True,
+                        "button_trigger": request.button_trigger,
                     },
                 )
                 while final is None:
-                    message = await asyncio.wait_for(read_frame(session.reader), timeout=30)
+                    timeout = 90 if request.button_trigger else 75
+                    message = await asyncio.wait_for(read_frame(session.reader), timeout=timeout)
                     if message.get("id") != request_id:
                         continue
                     operation = message.get("op")
@@ -174,15 +328,14 @@ class DeviceHub:
                     elif operation == "mic.data":
                         offset = message.get("offset")
                         data = message.get("data")
-                        expected_encoding = "ima_adpcm" if request.stream else "pcm_s16le"
-                        if message.get("encoding") != expected_encoding:
+                        if message.get("encoding") != "ima_adpcm":
                             raise RuntimeError(f"unexpected encoding: {message.get('encoding')}")
                         if offset != next_offset or not isinstance(data, bytes):
                             raise RuntimeError(
                                 f"PCM discontinuity: expected {next_offset}, got {offset}"
                             )
                         wire_data.extend(data)
-                        decoded = decoder.decode(data) if decoder is not None else data
+                        decoded = decoder.decode(data)
                         pcm.extend(decoded)
                         next_offset += len(decoded)
                     elif operation == "mic.end":
@@ -240,6 +393,129 @@ class DeviceHub:
                 "timed_out": final.get("timed_out"),
             }
 
+    async def play_tone(self, request: SpeakerToneRequest) -> dict[str, Any]:
+        session = self.session
+        if session is None:
+            raise ConnectionError("watch is not connected")
+
+        sample_count = SAMPLE_RATE_HZ * request.duration_ms // 1_000
+        pcm = bytearray(sample_count * 2)
+        amplitude = 32767 * request.amplitude_percent // 100
+        fade_samples = min(sample_count // 2, SAMPLE_RATE_HZ * 20 // 1_000)
+        for index in range(sample_count):
+            envelope = 1.0
+            if index < fade_samples:
+                envelope = index / fade_samples
+            elif index >= sample_count - fade_samples:
+                envelope = (sample_count - 1 - index) / fade_samples
+            sample = round(
+                amplitude
+                * envelope
+                * math.sin(2.0 * math.pi * request.frequency_hz * index / SAMPLE_RATE_HZ)
+            )
+            struct.pack_into("<h", pcm, index * 2, sample)
+
+        if request.encoding == "opus":
+            with OpusEncoder() as encoder:
+                packets = encoder.encode(pcm)
+            packet_durations = [0.020] * len(packets)
+        else:
+            wire_audio = ImaAdpcmEncoder().encode(pcm)
+            chunk_bytes = 1_280
+            packets = [
+                wire_audio[offset : offset + chunk_bytes]
+                for offset in range(0, len(wire_audio), chunk_bytes)
+            ]
+            packet_durations = [len(packet) / (SAMPLE_RATE_HZ // 2) for packet in packets]
+        wire_audio = b"".join(packets)
+
+        async with session.capture_lock:
+            self._next_id = (self._next_id + 1) & 0xFFFFFFFF
+            request_id = self._next_id
+            await send_frame(
+                session.writer,
+                {
+                    "v": 1,
+                    "id": request_id,
+                    "op": "speaker.start",
+                    "encoding": request.encoding,
+                    "sample_rate_hz": SAMPLE_RATE_HZ,
+                    "channels": 1,
+                    "sample_width_bytes": 2,
+                    "bytes": len(pcm),
+                    "wire_bytes": len(wire_audio),
+                },
+            )
+            ack = await asyncio.wait_for(read_frame(session.reader), timeout=10)
+            if (
+                ack.get("id") != request_id
+                or ack.get("op") != "speaker.ack"
+                or ack.get("rc") != 0
+            ):
+                raise RuntimeError(f"watch rejected speaker stream: {ack}")
+
+            sequence = 0
+            offset = 0
+            media_time = 0.0
+            prebuffer_seconds = 0.400
+            playback_clock: float | None = None
+            for packet, packet_duration in zip(packets, packet_durations, strict=True):
+                if playback_clock is not None:
+                    target = playback_clock + media_time + packet_duration - prebuffer_seconds
+                    delay = target - asyncio.get_running_loop().time()
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                await send_frame(
+                    session.writer,
+                    {
+                        "v": 1,
+                        "id": request_id,
+                        "op": "speaker.data",
+                        "seq": sequence,
+                        "offset": offset,
+                        "data": packet,
+                    },
+                )
+                sequence += 1
+                offset += len(packet)
+                media_time += packet_duration
+                if playback_clock is None and media_time >= prebuffer_seconds:
+                    playback_clock = asyncio.get_running_loop().time()
+
+            crc = binascii.crc32(wire_audio) & 0xFFFFFFFF
+            await send_frame(
+                session.writer,
+                {
+                    "v": 1,
+                    "id": request_id,
+                    "op": "speaker.end",
+                    "bytes": len(pcm),
+                    "wire_bytes": len(wire_audio),
+                    "crc32": crc,
+                },
+            )
+            final = await asyncio.wait_for(read_frame(session.reader), timeout=20)
+            if final.get("id") != request_id or final.get("op") != "speaker.end":
+                raise RuntimeError(f"unexpected speaker response: {final}")
+            if final.get("rc") != 0:
+                raise RuntimeError(f"speaker playback failed: {final}")
+            return {
+                "id": request_id,
+                "duration_ms": request.duration_ms,
+                "frequency_hz": request.frequency_hz,
+                "amplitude_percent": request.amplitude_percent,
+                "sample_rate_hz": SAMPLE_RATE_HZ,
+                "bytes": len(pcm),
+                "wire_bytes": len(wire_audio),
+                "encoding": request.encoding,
+                "crc32": f"{crc:08x}",
+                "watch_underruns": final.get("underruns"),
+                "watch_overflows": final.get("overflows"),
+                "watch_callbacks": final.get("callbacks"),
+                "watch_elapsed_ms": final.get("elapsed_ms"),
+                "watch_buffer_waits": final.get("buffer_waits"),
+            }
+
 
 hub = DeviceHub()
 tcp_server: asyncio.AbstractServer | None = None
@@ -261,7 +537,11 @@ async def device_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
         )
         if not authenticated:
             raise RuntimeError("invalid device hello")
-        session = await hub.attach(reader, writer)
+        session = await hub.attach(
+            reader,
+            writer,
+            aecm_ready=hello.get("aecm_ready") is True,
+        )
         await session.closed.wait()
     except (RuntimeError, asyncio.TimeoutError, asyncio.IncompleteReadError) as error:
         print(f"rejected watch connection from {peer}: {error}")
@@ -295,17 +575,13 @@ async def health() -> dict[str, Any]:
         "watch_connected": session is not None,
         "watch_peer": session.peer if session else None,
         "watch_connected_at": session.connected_at if session else None,
+        "watch_aecm_ready": session.aecm_ready if session else None,
         "tcp_port": tcp_port,
     }
 
 
 @app.post("/api/recordings")
 async def create_recording(request: RecordRequest) -> dict[str, Any]:
-    if not request.stream and request.duration_ms > 5_000:
-        raise HTTPException(
-            status_code=422,
-            detail="recordings longer than 5000 ms require stream=true",
-        )
     try:
         return await hub.record(request)
     except ConnectionError as error:
@@ -322,6 +598,16 @@ async def get_recording(filename: str) -> FileResponse:
     return FileResponse(path, media_type="audio/wav", filename=filename)
 
 
+@app.post("/api/speaker/tone")
+async def play_speaker_tone(request: SpeakerToneRequest) -> dict[str, Any]:
+    try:
+        return await hub.play_tone(request)
+    except ConnectionError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except (RuntimeError, asyncio.TimeoutError, asyncio.IncompleteReadError) as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+
 def main() -> None:
     global tcp_bind, tcp_port
     parser = argparse.ArgumentParser()
@@ -336,6 +622,7 @@ def main() -> None:
         app,
         host=args.http_bind,
         port=args.http_port,
+        timeout_graceful_shutdown=3,
     )
 
 

@@ -16,11 +16,11 @@ responses use the same `mic.start`, `mic.ack`, `mic.data`, and `mic.end` maps as
 the UART diagnostic. TCP supplies framing reliability, ordering, and retry; the
 final PCM CRC32 is retained as an end-to-end integrity check.
 
-Buffered captures are limited to 5 seconds. Streaming captures encode PCM as
-stateful 4-bit IMA-ADPCM (predictor/index start at zero), use incremental CRC32
-over the compressed byte stream, and support up to 60 seconds without
-allocating a minute of audio in device RAM. The backend decodes the stream to
-16-bit PCM before writing the WAV file.
+All captures are streamed as stateful 4-bit IMA-ADPCM (predictor/index start at
+zero), use incremental CRC32 over the compressed byte stream, and support up
+to 60 seconds without retaining the complete recording in device RAM. The
+backend decodes the stream to 16-bit PCM before writing the WAV file. The
+legacy request `stream` field is accepted but no longer changes this behavior.
 
 Build and flash through the CH340 console/download port:
 
@@ -55,3 +55,46 @@ Start a five-second recording after `/health` reports `watch_connected: true`:
 Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/recordings `
   -ContentType application/json -Body '{"duration_ms":5000,"stream":false}'
 ```
+
+For a repeatable acoustic test, arm the watch and start capture with KEY1:
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/recordings `
+  -ContentType application/json `
+  -Body '{"duration_ms":5000,"stream":false,"button_trigger":true}'
+```
+
+The watch waits up to 30 seconds for KEY1 and then waits another 500 ms so the
+button click is not included in the recording. This diagnostic sets the ADC
+capture gain to +24 dB.
+
+Stream a generated 1 kHz PCM tone from FastAPI to the watch speaker:
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/speaker/tone `
+  -ContentType application/json `
+  -Body '{"duration_ms":3000,"frequency_hz":1000,"amplitude_percent":35}'
+```
+
+The backend generates mono 16-bit PCM at 16 kHz with a 20 ms fade-in/fade-out.
+By default it encodes each 20 ms frame as one Opus packet at a target rate of
+16 kbit/s; the watch decodes each packet back to PCM for the DAC. The backend
+paces packets in real time after a 400 ms prebuffer, while device-side
+backpressure absorbs short PAN stalls. The response reports the watch's
+playback underrun, overflow, callback, elapsed-time, and buffer-wait counters.
+Microphone capture and this diagnostic playback are intentionally mutually
+exclusive until the AEC path is validated.
+
+IMA-ADPCM remains available as a diagnostic fallback by adding
+`"encoding":"ima_adpcm"` to the request. It uses roughly 64 kbit/s compared
+with the default Opus stream's roughly 16 kbit/s.
+
+The public-server-to-phone PAN path has shown stalls longer than 300 ms. The
+400 ms decoded-PCM jitter buffer and device-side backpressure make Opus usable
+on this link. PCM would require 256 kbit/s and IMA-ADPCM about 64 kbit/s, so
+Opus is the product-path baseline for streamed TTS and assistant audio.
+
+The firmware also builds SiFli's fixed-point WebRTC AECM implementation and
+runs a 16 kHz/160-sample self-test at boot. `/health` reports the result as
+`watch_aecm_ready`. This only verifies the algorithm port; acoustic validation
+still requires simultaneous DAC playback, capture, and delay calibration.
