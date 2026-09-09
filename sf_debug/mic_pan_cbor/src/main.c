@@ -38,6 +38,12 @@ LOG_MODULE_REGISTER(mic_pan, LOG_LEVEL_INF);
 #define TX_DATA_SIZE 1280U
 #define ADPCM_BLOCK_SIZE (PCM_BLOCK_SIZE / 4U)
 #define ADPCM_CHUNK_SIZE TX_DATA_SIZE
+#define AECM_FRAME_SAMPLES (PCM_BLOCK_SIZE / sizeof(int16_t))
+#define AEC_DIAG_PCM_BLOCK_SIZE (PCM_BLOCK_SIZE / 2U)
+#define AEC_DIAG_ADPCM_BLOCK_SIZE (AEC_DIAG_PCM_BLOCK_SIZE / 4U)
+#define AECM_BLOCK_WIRE_SIZE (AEC_DIAG_ADPCM_BLOCK_SIZE * 3U)
+#define AECM_CHUNK_SIZE (AECM_BLOCK_WIRE_SIZE * 10U)
+#define AECM_DELAY_MS 40
 #define MAX_STREAM_DURATION_MS 60000U
 #define SERVER_PORT CONFIG_MIC_PAN_SERVER_PORT
 #define CBOR_MAX 1536U
@@ -70,6 +76,7 @@ struct command {
 	uint32_t duration_ms;
 	bool stream;
 	bool button_trigger;
+	bool aec;
 };
 
 struct tx_item {
@@ -93,7 +100,13 @@ struct capture_result {
 	uint32_t clip_count;
 	uint32_t crc32;
 	bool stream;
+	bool aec;
 	bool timed_out;
+	uint32_t aec_frames;
+	uint32_t aec_process_us_total;
+	uint32_t aec_process_us_max;
+	uint32_t aec_far_misses;
+	uint32_t aec_errors;
 };
 
 K_MEM_SLAB_DEFINE(pcm_slab, sizeof(struct pcm_block), PCM_BLOCK_COUNT, 4);
@@ -102,12 +115,16 @@ K_MSGQ_DEFINE(command_queue, sizeof(struct command), 2, 4);
 K_MSGQ_DEFINE(tx_queue, sizeof(struct tx_item), TX_DEPTH, 4);
 K_MUTEX_DEFINE(socket_lock);
 K_SEM_DEFINE(record_button_sem, 0, 1);
+K_MSGQ_DEFINE(aec_far_queue, PCM_BLOCK_SIZE, 16, 4);
 /* SiFli's full-duplex talkback example reserves 32 KiB for encode, decode and
  * mixing.  This diagnostic only decodes one mono stream, so 24 KiB leaves
  * useful system RAM while retaining substantial scratch-stack headroom.
  */
 K_THREAD_STACK_DEFINE(mic_pan_net_stack, 24576);
-K_THREAD_STACK_DEFINE(mic_pan_capture_stack, 6144);
+/* WebRTC AECM's fixed-point FFT keeps several working arrays on the caller's
+ * stack.  Full-duplex capture also owns the three-track ADPCM staging buffers.
+ */
+K_THREAD_STACK_DEFINE(mic_pan_capture_stack, 12288);
 K_THREAD_STACK_DEFINE(mic_pan_tx_stack, 8192);
 
 static struct k_thread net_thread;
@@ -147,7 +164,12 @@ static enum speaker_encoding playback_encoding;
 static uint8_t __aligned(8) playback_opus_state[OPUS_DECODER_STATE_SIZE];
 static OpusDecoder *playback_opus_decoder;
 static bool aecm_self_test_ok;
+static atomic_t aec_capture_active;
+static atomic_t aec_far_drops;
+static atomic_t aec_speaker_end_pending;
 K_SEM_DEFINE(playback_done, 0, 1);
+
+static int send_speaker_reply(const char *op, uint32_t id, int rc);
 
 BUILD_ASSERT(ADC_GAIN_DB >= -60 && ADC_GAIN_DB <= 30);
 
@@ -232,6 +254,36 @@ static size_t ima_adpcm_encode(struct ima_adpcm_state *state, const uint8_t *pcm
 		output[i / 2U] = packed;
 	}
 	return (samples + 1U) / 2U;
+}
+
+static size_t ima_adpcm_encode_three(struct ima_adpcm_state states[3],
+				     const uint8_t *far_pcm, const uint8_t *raw_pcm,
+				     const uint8_t *aec_pcm, uint8_t *output)
+{
+	int16_t downsampled[3][AECM_FRAME_SAMPLES / 2U];
+	uint8_t encoded[3][AEC_DIAG_ADPCM_BLOCK_SIZE];
+	const int16_t *inputs[3] = {
+		(const int16_t *)far_pcm,
+		(const int16_t *)raw_pcm,
+		(const int16_t *)aec_pcm,
+	};
+
+	/* Keep AECM itself at 16 kHz; only its diagnostic copies are decimated
+	 * to 8 kHz so all three tracks fit reliably through the phone PAN uplink.
+	 */
+	for (size_t track = 0; track < 3U; track++) {
+		for (size_t i = 0; i < AECM_FRAME_SAMPLES / 2U; i++) {
+			downsampled[track][i] = inputs[track][i * 2U];
+		}
+		(void)ima_adpcm_encode(&states[track], (const uint8_t *)downsampled[track],
+			AEC_DIAG_PCM_BLOCK_SIZE, encoded[track]);
+	}
+	for (size_t i = 0; i < AEC_DIAG_ADPCM_BLOCK_SIZE; i++) {
+		output[i * 3U] = encoded[0][i];
+		output[i * 3U + 1U] = encoded[1][i];
+		output[i * 3U + 2U] = encoded[2][i];
+	}
+	return AECM_BLOCK_WIRE_SIZE;
 }
 
 static size_t ima_adpcm_decode(struct ima_adpcm_state *state, const uint8_t *encoded,
@@ -344,21 +396,25 @@ static int send_item(const struct tx_item *item)
 			put_key(zse, "v") && zcbor_uint32_put(zse, 1) &&
 			put_key(zse, "id") && zcbor_uint32_put(zse, item->id) &&
 			put_key(zse, "op") && put_text(zse, "mic.data") &&
-			put_key(zse, "encoding") && put_text(zse, "ima_adpcm") &&
+			put_key(zse, "encoding") &&
+			put_text(zse, result.aec ? "ima_adpcm_3ch" : "ima_adpcm") &&
 			put_key(zse, "seq") && zcbor_uint32_put(zse, item->seq) &&
 			put_key(zse, "offset") && zcbor_uint32_put(zse, item->offset) &&
 			put_key(zse, "data") &&
 			zcbor_bstr_encode_ptr(zse, (const char *)item->data, item->length) &&
 			zcbor_map_end_encode(zse, 7);
 	} else {
-		ok = zcbor_map_start_encode(zse, 14) &&
+		ok = zcbor_map_start_encode(zse, 19) &&
 			put_key(zse, "v") && zcbor_uint32_put(zse, 1) &&
 			put_key(zse, "id") && zcbor_uint32_put(zse, result.id) &&
 			put_key(zse, "op") && put_text(zse, "mic.end") &&
-			put_key(zse, "samples") && zcbor_uint32_put(zse, result.bytes / 2U) &&
-			put_key(zse, "bytes") && zcbor_uint32_put(zse, result.bytes) &&
+			put_key(zse, "samples") &&
+			zcbor_uint32_put(zse, result.aec ? result.bytes / 4U : result.bytes / 2U) &&
+			put_key(zse, "bytes") &&
+			zcbor_uint32_put(zse, result.aec ? result.bytes / 2U : result.bytes) &&
 			put_key(zse, "wire_bytes") && zcbor_uint32_put(zse, result.wire_bytes) &&
-			put_key(zse, "encoding") && put_text(zse, "ima_adpcm") &&
+			put_key(zse, "encoding") &&
+			put_text(zse, result.aec ? "ima_adpcm_3ch" : "ima_adpcm") &&
 			put_key(zse, "dropped_blocks") && zcbor_uint32_put(zse, result.dropped_blocks) &&
 			put_key(zse, "tx_dropped_blocks") && zcbor_uint32_put(zse, result.tx_dropped_blocks) &&
 			put_key(zse, "peak") && zcbor_uint32_put(zse, result.peak) &&
@@ -366,7 +422,15 @@ static int send_item(const struct tx_item *item)
 			put_key(zse, "clip_count") && zcbor_uint32_put(zse, result.clip_count) &&
 			put_key(zse, "crc32") && zcbor_uint32_put(zse, result.crc32) &&
 			put_key(zse, "timed_out") && zcbor_bool_put(zse, result.timed_out) &&
-			zcbor_map_end_encode(zse, 14);
+			put_key(zse, "aec_frames") && zcbor_uint32_put(zse, result.aec_frames) &&
+			put_key(zse, "aec_process_us_total") &&
+			zcbor_uint32_put(zse, result.aec_process_us_total) &&
+			put_key(zse, "aec_process_us_max") &&
+			zcbor_uint32_put(zse, result.aec_process_us_max) &&
+			put_key(zse, "aec_far_misses") &&
+			zcbor_uint32_put(zse, result.aec_far_misses) &&
+			put_key(zse, "aec_errors") && zcbor_uint32_put(zse, result.aec_errors) &&
+			zcbor_map_end_encode(zse, 19);
 	}
 	return ok ? send_cbor(payload, zse->payload_mut - payload) : -EMSGSIZE;
 }
@@ -396,6 +460,18 @@ static void drain_pcm(void)
 	}
 }
 
+static void aec_far_put(const uint8_t *pcm)
+{
+	uint8_t discarded[PCM_BLOCK_SIZE];
+
+	if (!atomic_get(&aec_capture_active)) { return; }
+	if (k_msgq_put(&aec_far_queue, pcm, K_NO_WAIT) == 0) { return; }
+	/* Keep the freshest DAC reference if AEC processing temporarily lags. */
+	(void)k_msgq_get(&aec_far_queue, discarded, K_NO_WAIT);
+	(void)k_msgq_put(&aec_far_queue, pcm, K_NO_WAIT);
+	atomic_inc(&aec_far_drops);
+}
+
 static void playback_tx_done(const struct device *dev, void *user_data)
 {
 	uint32_t available;
@@ -410,6 +486,7 @@ static void playback_tx_done(const struct device *dev, void *user_data)
 	}
 	if (!playback_primed) {
 		memset(playback_dma_block, 0, sizeof(playback_dma_block));
+		aec_far_put(playback_dma_block);
 		playback_error = audio_codec_write(dev, playback_dma_block,
 						 sizeof(playback_dma_block));
 		if (playback_error < 0) { k_sem_give(&playback_done); }
@@ -426,6 +503,7 @@ static void playback_tx_done(const struct device *dev, void *user_data)
 			k_sem_give(&playback_done);
 		}
 	}
+	aec_far_put(playback_dma_block);
 	playback_error = audio_codec_write(dev, playback_dma_block,
 					 sizeof(playback_dma_block));
 	if (playback_error < 0) {
@@ -436,10 +514,12 @@ static void playback_tx_done(const struct device *dev, void *user_data)
 static void playback_stop(void)
 {
 	if (atomic_cas(&playback_running, 1, 0)) {
-		(void)audio_codec_stop(codec, AUDIO_DAI_DIR_TX);
-		(void)audio_codec_register_done_callback(codec, NULL, NULL, NULL, NULL);
+		if (!atomic_get(&aec_capture_active)) {
+			(void)audio_codec_stop(codec, AUDIO_DAI_DIR_TX);
+			(void)audio_codec_register_done_callback(codec, NULL, NULL, NULL, NULL);
+			codec_prepared = false;
+		}
 	}
-	codec_prepared = false;
 	playback_primed = false;
 	ring_buf_reset(&playback_ring);
 }
@@ -468,7 +548,8 @@ static int playback_start(uint32_t id, uint32_t total_bytes, uint32_t total_wire
 	    (total_bytes % (OPUS_FRAME_SAMPLES * sizeof(int16_t))) != 0U) {
 		return -EINVAL;
 	}
-	if (atomic_get(&recording_state) || !atomic_cas(&playback_running, 0, 1)) {
+	if ((atomic_get(&recording_state) && !atomic_get(&aec_capture_active)) ||
+	    !atomic_cas(&playback_running, 0, 1)) {
 		return -EBUSY;
 	}
 	playback_id = id;
@@ -486,6 +567,7 @@ static int playback_start(uint32_t id, uint32_t total_bytes, uint32_t total_wire
 	playback_drain_blocks = 0;
 	playback_primed = false;
 	playback_error = 0;
+	atomic_clear(&aec_speaker_end_pending);
 	playback_encoding = encoding;
 	playback_adpcm = (struct ima_adpcm_state){ 0 };
 	playback_opus_decoder = NULL;
@@ -510,7 +592,9 @@ static int playback_start(uint32_t id, uint32_t total_bytes, uint32_t total_wire
 	if (rc == 0) { rc = audio_codec_configure(codec, &cfg); }
 	if (rc == 0) {
 		rc = audio_codec_register_done_callback(codec, playback_tx_done,
-						NULL, NULL, NULL);
+						NULL,
+						atomic_get(&aec_capture_active) ? rx_done : NULL,
+						NULL);
 	}
 	if (rc == 0) {
 		rc = audio_codec_set_property(codec, AUDIO_PROPERTY_OUTPUT_VOLUME,
@@ -518,9 +602,13 @@ static int playback_start(uint32_t id, uint32_t total_bytes, uint32_t total_wire
 	}
 	if (rc == 0) {
 		memset(playback_dma_block, 0, sizeof(playback_dma_block));
+		aec_far_put(playback_dma_block);
 		rc = audio_codec_write(codec, playback_dma_block, sizeof(playback_dma_block));
 	}
-	if (rc == 0) { rc = audio_codec_start(codec, AUDIO_DAI_DIR_TX); }
+	if (rc == 0) {
+		rc = audio_codec_start(codec, atomic_get(&aec_capture_active) ?
+			AUDIO_DAI_DIR_TX | AUDIO_DAI_DIR_RX : AUDIO_DAI_DIR_TX);
+	}
 	if (rc != 0) {
 		playback_stop();
 		return rc;
@@ -579,6 +667,11 @@ static void capture_entry(void *a, void *b, void *c)
 		int rc;
 		struct tx_item stream_item = { .kind = TX_DATA };
 		struct ima_adpcm_state adpcm = { 0 };
+		struct ima_adpcm_state aec_adpcm[3] = { 0 };
+		void *aecm = NULL;
+		AecmConfig aecm_config = { .cngMode = 1, .echoMode = 3 };
+		uint8_t far_pcm[PCM_BLOCK_SIZE] = { 0 };
+		uint8_t aec_pcm[PCM_BLOCK_SIZE];
 
 		k_msgq_get(&command_queue, &cmd, K_FOREVER);
 		memset(&result, 0, sizeof(result));
@@ -587,6 +680,7 @@ static void capture_entry(void *a, void *b, void *c)
 		 * stream flag remains in the wire command for protocol compatibility.
 		 */
 		result.stream = true;
+		result.aec = cmd.aec;
 		target = SAMPLE_RATE_HZ * 2U * cmd.duration_ms / 1000U;
 		if (cmd.button_trigger) {
 			LOG_INF("recording armed; press KEY1 to start");
@@ -601,9 +695,35 @@ static void capture_entry(void *a, void *b, void *c)
 			k_sleep(K_MSEC(500));
 		}
 		deadline = k_uptime_get() + cmd.duration_ms + 500U;
-		rc = prepare_codec();
-		if (rc == 0) { rc = audio_codec_start(codec, AUDIO_DAI_DIR_RX); }
+		rc = 0;
+		if (cmd.aec) {
+			if (!aecm_self_test_ok) {
+				rc = -ENOTSUP;
+			} else {
+				aecm = WebRtcAecm_Create();
+				if (aecm == NULL) { rc = -ENOMEM; }
+			}
+			if (rc == 0 && WebRtcAecm_Init(aecm, SAMPLE_RATE_HZ) != 0) {
+				rc = -EIO;
+			}
+			if (rc == 0 && WebRtcAecm_set_config(aecm, aecm_config) != 0) {
+				rc = -EIO;
+			}
+			if (rc == 0) {
+				k_msgq_purge(&aec_far_queue);
+				atomic_clear(&aec_far_drops);
+				atomic_set(&aec_capture_active, 1);
+			}
+		}
+		if (rc == 0) { rc = prepare_codec(); }
+		/* In AEC mode playback_start() starts TX and RX together. Starting
+		 * them separately makes the SF32 driver recalibrate the PLL while RX
+		 * is live and can stall indefinitely waiting for lock.
+		 */
+		if (rc == 0 && !cmd.aec) { rc = audio_codec_start(codec, AUDIO_DAI_DIR_RX); }
 		if (rc != 0) {
+			atomic_clear(&aec_capture_active);
+			if (aecm != NULL) { WebRtcAecm_Free(aecm); }
 			codec_prepared = false;
 			LOG_ERR("microphone start failed: %d", rc);
 			atomic_clear(&capture_requested);
@@ -630,17 +750,44 @@ static void capture_entry(void *a, void *b, void *c)
 			if (stream_item.length == 0U) {
 				stream_item.id = cmd.id;
 				stream_item.seq = seq++;
-				stream_item.offset = result.bytes;
+				stream_item.offset = cmd.aec ? result.bytes / 2U : result.bytes;
 			}
-			size_t encoded = ima_adpcm_encode(&adpcm, block->data, count,
-				&stream_item.data[stream_item.length]);
+			size_t encoded;
+			if (cmd.aec) {
+				uint32_t started = k_cycle_get_32();
+				if (k_msgq_get(&aec_far_queue, far_pcm, K_NO_WAIT) != 0) {
+					memset(far_pcm, 0, sizeof(far_pcm));
+					result.aec_far_misses++;
+				}
+				int far_count = WebRtcAecm_BufferFarend(aecm,
+					(const int16_t *)far_pcm, AECM_FRAME_SAMPLES);
+				int process_rc = WebRtcAecm_Process(aecm,
+					(const int16_t *)block->data, NULL, (int16_t *)aec_pcm,
+					AECM_FRAME_SAMPLES, AECM_DELAY_MS);
+				uint32_t elapsed_us = k_cyc_to_us_floor32(k_cycle_get_32() - started);
+				result.aec_frames++;
+				result.aec_process_us_total += elapsed_us;
+				result.aec_process_us_max = MAX(result.aec_process_us_max, elapsed_us);
+				if (far_count != AECM_FRAME_SAMPLES || process_rc != 0) {
+					memcpy(aec_pcm, block->data, count);
+					result.aec_errors++;
+				}
+				encoded = ima_adpcm_encode_three(aec_adpcm, far_pcm, block->data,
+					aec_pcm, &stream_item.data[stream_item.length]);
+			} else {
+				encoded = ima_adpcm_encode(&adpcm, block->data, count,
+					&stream_item.data[stream_item.length]);
+			}
 			result.crc32 = crc32_ieee_update(result.crc32,
 				&stream_item.data[stream_item.length], encoded);
 			stream_item.length += encoded;
 			result.wire_bytes += encoded;
-			if (stream_item.length == ADPCM_CHUNK_SIZE) {
+			uint32_t chunk_size = cmd.aec ? AECM_CHUNK_SIZE : ADPCM_CHUNK_SIZE;
+			uint32_t encoded_block_size = cmd.aec ? AECM_BLOCK_WIRE_SIZE :
+				ADPCM_BLOCK_SIZE;
+			if (stream_item.length == chunk_size) {
 				if (k_msgq_put(&tx_queue, &stream_item, K_NO_WAIT) != 0) {
-					result.tx_dropped_blocks += ADPCM_CHUNK_SIZE / ADPCM_BLOCK_SIZE;
+					result.tx_dropped_blocks += chunk_size / encoded_block_size;
 				}
 				stream_item.length = 0U;
 			}
@@ -649,7 +796,25 @@ static void capture_entry(void *a, void *b, void *c)
 		}
 		result.timed_out = atomic_get(&capture_requested) && result.bytes < target;
 		atomic_clear(&capture_requested);
-		(void)audio_codec_stop(codec, AUDIO_DAI_DIR_RX);
+		if (cmd.aec) {
+			atomic_clear(&aec_capture_active);
+			result.aec_far_misses += (uint32_t)atomic_get(&aec_far_drops);
+			(void)audio_codec_stop(codec, AUDIO_DAI_DIR_RX | AUDIO_DAI_DIR_TX);
+			(void)audio_codec_register_done_callback(codec, NULL, NULL, NULL, NULL);
+			atomic_clear(&playback_running);
+			if (atomic_cas(&aec_speaker_end_pending, 1, 0)) {
+				int speaker_rc = playback_error;
+
+				LOG_INF("AEC speaker stream finished: id=%u bytes=%u crc=%08x "
+					"underruns=%u overflows=%u result=%d",
+					playback_id, playback_received_bytes, playback_crc32,
+					playback_underruns, playback_overflows, speaker_rc);
+				(void)send_speaker_reply("speaker.end", playback_id, speaker_rc);
+			}
+			if (aecm != NULL) { WebRtcAecm_Free(aecm); }
+		} else {
+			(void)audio_codec_stop(codec, AUDIO_DAI_DIR_RX);
+		}
 		/* The SF32 codec driver does not reliably restart RX from its stopped
 		 * state without a fresh configure sequence.
 		 */
@@ -658,7 +823,9 @@ static void capture_entry(void *a, void *b, void *c)
 		if (stream_item.length > 0U) {
 			if (k_msgq_put(&tx_queue, &stream_item, K_NO_WAIT) != 0) {
 				result.tx_dropped_blocks +=
-					(stream_item.length + ADPCM_BLOCK_SIZE - 1U) / ADPCM_BLOCK_SIZE;
+					(stream_item.length + (cmd.aec ? AECM_BLOCK_WIRE_SIZE :
+					 ADPCM_BLOCK_SIZE) - 1U) /
+					(cmd.aec ? AECM_BLOCK_WIRE_SIZE : ADPCM_BLOCK_SIZE);
 			}
 		}
 		result.rms = samples == 0 ? 0 : integer_sqrt(squares / samples);
@@ -698,7 +865,7 @@ static bool decode_start(const uint8_t *payload, size_t length, struct command *
 {
 	uint32_t version;
 	struct zcbor_string op;
-	ZCBOR_STATE_D(zsd, 2, payload, length, 1, 8);
+	ZCBOR_STATE_D(zsd, 2, payload, length, 1, 9);
 	bool ok = zcbor_unordered_map_start_decode(zsd) &&
 		zcbor_search_key_tstr_lit(zsd, "v") && zcbor_uint32_decode(zsd, &version) &&
 		zcbor_search_key_tstr_lit(zsd, "id") && zcbor_uint32_decode(zsd, &cmd->id) &&
@@ -708,6 +875,7 @@ static bool decode_start(const uint8_t *payload, size_t length, struct command *
 		zcbor_search_key_tstr_lit(zsd, "stream") && zcbor_bool_decode(zsd, &cmd->stream) &&
 		zcbor_search_key_tstr_lit(zsd, "button_trigger") &&
 		zcbor_bool_decode(zsd, &cmd->button_trigger) &&
+		zcbor_search_key_tstr_lit(zsd, "aec") && zcbor_bool_decode(zsd, &cmd->aec) &&
 		zcbor_unordered_map_end_decode(zsd);
 	return ok && version == 1 && op.len == 9 && memcmp(op.value, "mic.start", 9) == 0;
 }
@@ -907,6 +1075,17 @@ static int handle_speaker_end(const uint8_t *payload, size_t length)
 		rc = -EBADMSG;
 	}
 	atomic_set(&playback_input_ended, 1);
+	if (atomic_get(&aec_capture_active)) {
+		/* RX and TX share the codec clock in full-duplex mode.  Let the
+		 * capture task stop both directions and report the final playback
+		 * statistics instead of blocking this network receive loop.
+		 */
+		if (rc != 0) {
+			playback_error = rc;
+		}
+		atomic_set(&aec_speaker_end_pending, 1);
+		return 0;
+	}
 	if (k_sem_take(&playback_done, K_SECONDS(15)) != 0 && rc == 0) {
 		rc = -ETIMEDOUT;
 	}
@@ -977,7 +1156,8 @@ static void net_entry(void *a, void *b, void *c)
 					queue_ack(0, -EBADMSG);
 					continue;
 				}
-				if (cmd.duration_ms == 0 || cmd.duration_ms > MAX_STREAM_DURATION_MS) {
+				if (cmd.duration_ms == 0 || cmd.duration_ms > MAX_STREAM_DURATION_MS ||
+				    (cmd.aec && (cmd.duration_ms % 10U) != 0U)) {
 					queue_ack(cmd.id, -ERANGE);
 				} else if (atomic_get(&playback_running) ||
 					   !atomic_cas(&recording_state, 0, 1)) {

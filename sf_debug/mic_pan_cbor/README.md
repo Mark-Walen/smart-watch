@@ -82,8 +82,8 @@ By default it encodes each 20 ms frame as one Opus packet at a target rate of
 paces packets in real time after a 400 ms prebuffer, while device-side
 backpressure absorbs short PAN stalls. The response reports the watch's
 playback underrun, overflow, callback, elapsed-time, and buffer-wait counters.
-Microphone capture and this diagnostic playback are intentionally mutually
-exclusive until the AEC path is validated.
+Ordinary microphone capture and speaker playback remain mutually exclusive;
+the AEC diagnostic below starts codec RX and TX together on their shared clock.
 
 IMA-ADPCM remains available as a diagnostic fallback by adding
 `"encoding":"ima_adpcm"` to the request. It uses roughly 64 kbit/s compared
@@ -96,5 +96,22 @@ Opus is the product-path baseline for streamed TTS and assistant audio.
 
 The firmware also builds SiFli's fixed-point WebRTC AECM implementation and
 runs a 16 kHz/160-sample self-test at boot. `/health` reports the result as
-`watch_aecm_ready`. This only verifies the algorithm port; acoustic validation
-still requires simultaneous DAC playback, capture, and delay calibration.
+`watch_aecm_ready`.
+
+Run a controlled full-duplex AEC test with a generated far-end tone:
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/aec/test `
+  -ContentType application/json `
+  -Body '{"duration_ms":3000,"frequency_hz":1000,"amplitude_percent":25}'
+```
+
+AECM continues to process 16 kHz, 10 ms frames on the watch. For diagnostics,
+the actual DAC reference, raw microphone, and AEC output are independently
+downsampled to 8 kHz and IMA-ADPCM encoded. This keeps the three-track uplink
+at 96 kbit/s so it fits through the measured phone PAN uplink without dropping
+audio. The response links all three WAV files and reports CRC integrity, DMA
+and transport drops, AEC processing time, far-reference misses, signal levels,
+and estimated echo attenuation. The attenuation estimate ignores the first
+second of AEC adaptation and is meaningful only for a controlled test with no
+near-end speech.

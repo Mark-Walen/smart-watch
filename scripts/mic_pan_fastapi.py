@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field
 
 MAX_FRAME_BYTES = 2048
 SAMPLE_RATE_HZ = 16_000
+AEC_DIAG_SAMPLE_RATE_HZ = 8_000
 RECORDINGS_DIR = Path(__file__).resolve().parents[1] / "recordings" / "mic_pan"
 DEVICE_ID = os.environ.get("MIC_DEVICE_ID", "sf32-watch")
 DEVICE_TOKEN = os.environ.get("MIC_DEVICE_TOKEN", "")
@@ -173,7 +174,6 @@ class OpusEncoder:
         if getattr(self, "state", None):
             self.library.opus_encoder_destroy(self.state)
             self.state = None
-
     def encode(self, pcm: bytes) -> list[bytes]:
         frame_bytes = self.FRAME_SAMPLES * 2
         if len(pcm) == 0 or len(pcm) % frame_bytes:
@@ -197,6 +197,51 @@ class OpusEncoder:
 
     def __exit__(self, *_: object) -> None:
         self.close()
+
+
+def pcm_signal_metrics(pcm: bytes) -> dict[str, float | int | None]:
+    samples = [value[0] for value in struct.iter_unpack("<h", pcm)]
+    if not samples:
+        return {"rms": 0.0, "rms_dbfs": None, "peak": 0}
+    mean_square = sum(sample * sample for sample in samples) / len(samples)
+    rms = math.sqrt(mean_square)
+    return {
+        "rms": round(rms, 2),
+        "rms_dbfs": round(20 * math.log10(rms / 32768), 2) if rms else None,
+        "peak": max(abs(sample) for sample in samples),
+    }
+
+
+def estimate_echo_attenuation_db(far: bytes, raw: bytes, aec: bytes) -> float | None:
+    tracks = [
+        [value[0] for value in struct.iter_unpack("<h", pcm)]
+        for pcm in (far, raw, aec)
+    ]
+    frame_samples = AEC_DIAG_SAMPLE_RATE_HZ // 100
+    start = AEC_DIAG_SAMPLE_RATE_HZ  # Ignore the first second of AEC adaptation.
+    far_energies = [
+        sum(sample * sample for sample in tracks[0][offset : offset + frame_samples])
+        for offset in range(start, len(tracks[0]), frame_samples)
+    ]
+    if not far_energies or max(far_energies) == 0:
+        return None
+    active_threshold = max(far_energies) / 100
+    active_frames = [
+        index for index, energy in enumerate(far_energies) if energy >= active_threshold
+    ]
+    raw_energy = 0
+    aec_energy = 0
+    for index in active_frames:
+        offset = start + index * frame_samples
+        raw_energy += sum(
+            sample * sample for sample in tracks[1][offset : offset + frame_samples]
+        )
+        aec_energy += sum(
+            sample * sample for sample in tracks[2][offset : offset + frame_samples]
+        )
+    if raw_energy == 0 or aec_energy == 0:
+        return None
+    return round(10 * math.log10(raw_energy / aec_energy), 2)
 
 
 async def send_frame(writer: asyncio.StreamWriter, message: dict[str, Any]) -> None:
@@ -226,6 +271,12 @@ class SpeakerToneRequest(BaseModel):
     frequency_hz: int = Field(default=1_000, ge=100, le=4_000)
     amplitude_percent: int = Field(default=35, ge=1, le=80)
     encoding: Literal["opus", "ima_adpcm"] = "opus"
+
+
+class AecTestRequest(BaseModel):
+    duration_ms: int = Field(default=3_000, ge=1_000, le=10_000, multiple_of=20)
+    frequency_hz: int = Field(default=1_000, ge=100, le=3_500)
+    amplitude_percent: int = Field(default=35, ge=1, le=80)
 
 
 @dataclass
@@ -314,6 +365,7 @@ class DeviceHub:
                         # public request field for backward-compatible clients.
                         "stream": True,
                         "button_trigger": request.button_trigger,
+                        "aec": False,
                     },
                 )
                 while final is None:
@@ -516,6 +568,279 @@ class DeviceHub:
                 "watch_buffer_waits": final.get("buffer_waits"),
             }
 
+    async def aec_test(self, request: AecTestRequest) -> dict[str, Any]:
+        session = self.session
+        if session is None:
+            raise ConnectionError("watch is not connected")
+        if not session.aecm_ready:
+            raise RuntimeError("watch AECM self-test is not ready")
+
+        sample_count = SAMPLE_RATE_HZ * request.duration_ms // 1_000
+        tone_pcm = bytearray(sample_count * 2)
+        amplitude = 32767 * request.amplitude_percent // 100
+        fade_samples = min(sample_count // 2, SAMPLE_RATE_HZ * 20 // 1_000)
+        for index in range(sample_count):
+            envelope = 1.0
+            if index < fade_samples:
+                envelope = index / fade_samples
+            elif index >= sample_count - fade_samples:
+                envelope = (sample_count - 1 - index) / fade_samples
+            sample = round(
+                amplitude
+                * envelope
+                * math.sin(2.0 * math.pi * request.frequency_hz * index / SAMPLE_RATE_HZ)
+            )
+            struct.pack_into("<h", tone_pcm, index * 2, sample)
+
+        with OpusEncoder() as encoder:
+            packets = encoder.encode(tone_pcm)
+        wire_audio = b"".join(packets)
+        # Leave enough tail for the 400 ms playback jitter buffer and for AECM
+        # processing on the shared codec clock before RX stops TX as a pair.
+        capture_duration_ms = request.duration_ms + 3_000
+        tracks = [bytearray(), bytearray(), bytearray()]
+        decoders = [ImaAdpcmDecoder(), ImaAdpcmDecoder(), ImaAdpcmDecoder()]
+        capture_wire = bytearray()
+        capture_next_offset = 0
+        capture_missing_bytes = 0
+        capture_final: dict[str, Any] | None = None
+        speaker_final: dict[str, Any] | None = None
+
+        async def read_aec_frame(stage: str, timeout: float) -> dict[str, Any]:
+            try:
+                return await asyncio.wait_for(read_frame(session.reader), timeout=timeout)
+            except asyncio.TimeoutError as error:
+                raise RuntimeError(f"AEC test timed out waiting for {stage}") from error
+
+        def consume_capture(message: dict[str, Any], capture_id: int) -> None:
+            nonlocal capture_next_offset, capture_missing_bytes, capture_final
+            if message.get("id") != capture_id:
+                return
+            operation = message.get("op")
+            if operation == "mic.ack":
+                if message.get("rc") != 0:
+                    raise RuntimeError(f"watch rejected AEC capture: {message}")
+                return
+            if operation == "mic.end":
+                capture_final = message
+                return
+            if operation != "mic.data":
+                return
+            data = message.get("data")
+            issues = []
+            if message.get("encoding") != "ima_adpcm_3ch":
+                issues.append(f"encoding={message.get('encoding')!r}")
+            frame_offset = message.get("offset")
+            if not isinstance(frame_offset, int) or frame_offset < capture_next_offset:
+                issues.append(f"offset={frame_offset}, expected>={capture_next_offset}")
+            if not isinstance(data, bytes):
+                issues.append(f"data_type={type(data).__name__}")
+            elif len(data) % 3:
+                issues.append(f"data_length={len(data)}")
+            if issues:
+                raise RuntimeError(
+                    f"invalid AEC capture frame seq={message.get('seq')}: "
+                    + ", ".join(issues)
+                )
+            if frame_offset > capture_next_offset:
+                gap = frame_offset - capture_next_offset
+                for track in tracks:
+                    track.extend(bytes(gap))
+                capture_missing_bytes += gap
+                capture_next_offset = frame_offset
+            capture_wire.extend(data)
+            decoded_lengths = []
+            for track_index in range(3):
+                decoded = decoders[track_index].decode(data[track_index::3])
+                tracks[track_index].extend(decoded)
+                decoded_lengths.append(len(decoded))
+            if len(set(decoded_lengths)) != 1:
+                raise RuntimeError("AEC track lengths diverged")
+            capture_next_offset += decoded_lengths[0]
+
+        async with session.capture_lock:
+            self._next_id = (self._next_id + 1) & 0xFFFFFFFF
+            capture_id = self._next_id
+            self._next_id = (self._next_id + 1) & 0xFFFFFFFF
+            speaker_id = self._next_id
+            await send_frame(
+                session.writer,
+                {
+                    "v": 1,
+                    "id": capture_id,
+                    "op": "mic.start",
+                    "duration_ms": capture_duration_ms,
+                    "stream": True,
+                    "button_trigger": False,
+                    "aec": True,
+                },
+            )
+            while True:
+                message = await read_aec_frame("microphone acknowledgement", 15)
+                consume_capture(message, capture_id)
+                if message.get("id") == capture_id and message.get("op") == "mic.ack":
+                    break
+
+            await send_frame(
+                session.writer,
+                {
+                    "v": 1,
+                    "id": speaker_id,
+                    "op": "speaker.start",
+                    "encoding": "opus",
+                    "sample_rate_hz": SAMPLE_RATE_HZ,
+                    "channels": 1,
+                    "sample_width_bytes": 2,
+                    "bytes": len(tone_pcm),
+                    "wire_bytes": len(wire_audio),
+                },
+            )
+            while True:
+                message = await read_aec_frame("speaker acknowledgement", 15)
+                consume_capture(message, capture_id)
+                if message.get("id") == speaker_id and message.get("op") == "speaker.ack":
+                    if message.get("rc") != 0:
+                        raise RuntimeError(f"watch rejected AEC playback: {message}")
+                    break
+
+            async def collect_completion() -> None:
+                nonlocal speaker_final
+                while capture_final is None or speaker_final is None:
+                    message = await read_frame(session.reader)
+                    consume_capture(message, capture_id)
+                    if (
+                        message.get("id") == speaker_id
+                        and message.get("op") == "speaker.end"
+                    ):
+                        speaker_final = message
+
+            # The PAN socket is full duplex, but StreamReader has a single
+            # consumer.  Keep that consumer active while the coroutine below
+            # paces downlink Opus packets; otherwise the watch's three-track
+            # uplink queue fills during playback and drops capture frames.
+            completion_task = asyncio.create_task(collect_completion())
+            try:
+                playback_clock: float | None = None
+                media_time = 0.0
+                prebuffer_seconds = 0.400
+                offset = 0
+                for sequence, packet in enumerate(packets):
+                    if playback_clock is not None:
+                        target = playback_clock + media_time + 0.020 - prebuffer_seconds
+                        delay = target - asyncio.get_running_loop().time()
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                    await send_frame(
+                        session.writer,
+                        {
+                            "v": 1,
+                            "id": speaker_id,
+                            "op": "speaker.data",
+                            "seq": sequence,
+                            "offset": offset,
+                            "data": packet,
+                        },
+                    )
+                    offset += len(packet)
+                    media_time += 0.020
+                    if playback_clock is None and media_time >= prebuffer_seconds:
+                        playback_clock = asyncio.get_running_loop().time()
+
+                speaker_crc = binascii.crc32(wire_audio) & 0xFFFFFFFF
+                await send_frame(
+                    session.writer,
+                    {
+                        "v": 1,
+                        "id": speaker_id,
+                        "op": "speaker.end",
+                        "bytes": len(tone_pcm),
+                        "wire_bytes": len(wire_audio),
+                        "crc32": speaker_crc,
+                    },
+                )
+                try:
+                    await asyncio.wait_for(completion_task, timeout=40)
+                except asyncio.TimeoutError as error:
+                    raise RuntimeError(
+                        "AEC test timed out waiting for completion: "
+                        f"capture={capture_final is not None}, "
+                        f"playback={speaker_final is not None}, "
+                        f"decoded_bytes={len(tracks[0])}"
+                    ) from error
+            finally:
+                if not completion_task.done():
+                    completion_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await completion_task
+
+        if capture_final.get("rc", 0) != 0 or speaker_final.get("rc") != 0:
+            raise RuntimeError(
+                f"AEC test failed: capture={capture_final}, speaker={speaker_final}"
+            )
+        expected_bytes = capture_final.get("bytes")
+        if isinstance(expected_bytes, int) and len(tracks[0]) < expected_bytes:
+            trailing_gap = expected_bytes - len(tracks[0])
+            for track in tracks:
+                track.extend(bytes(trailing_gap))
+            capture_missing_bytes += trailing_gap
+        if any(len(track) != expected_bytes for track in tracks):
+            raise RuntimeError("AEC decoded track length mismatch")
+        expected_wire_bytes = capture_final.get("wire_bytes")
+        missing_wire_bytes = capture_missing_bytes * 3 // 4
+        if len(capture_wire) + missing_wire_bytes != expected_wire_bytes:
+            raise RuntimeError("AEC wire length mismatch")
+        capture_crc = binascii.crc32(capture_wire) & 0xFFFFFFFF
+        crc_verified = capture_missing_bytes == 0 and capture_crc == capture_final.get("crc32")
+        if capture_missing_bytes == 0 and not crc_verified:
+            raise RuntimeError("AEC capture CRC mismatch")
+
+        RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
+        names = ("far", "raw", "aec")
+        files: dict[str, str] = {}
+        for name, pcm in zip(names, tracks, strict=True):
+            filename = f"aec-{capture_id:08x}-{name}.wav"
+            output = RECORDINGS_DIR / filename
+            with wave.open(str(output), "wb") as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(AEC_DIAG_SAMPLE_RATE_HZ)
+                wav.writeframes(pcm)
+            self.recordings[filename] = output
+            files[name] = f"/api/recordings/{filename}"
+
+        aec_frames = capture_final.get("aec_frames") or 0
+        total_us = capture_final.get("aec_process_us_total") or 0
+        signal_metrics = {
+            name: pcm_signal_metrics(bytes(pcm))
+            for name, pcm in zip(names, tracks, strict=True)
+        }
+        return {
+            "capture_id": capture_id,
+            "speaker_id": speaker_id,
+            "duration_ms": capture_duration_ms,
+            "tone_duration_ms": request.duration_ms,
+            "track_sample_rate_hz": AEC_DIAG_SAMPLE_RATE_HZ,
+            "tracks": files,
+            "bytes_per_track": expected_bytes,
+            "wire_bytes": len(capture_wire),
+            "missing_bytes_per_track": capture_missing_bytes,
+            "crc32": f"{capture_crc:08x}" if crc_verified else None,
+            "crc_verified": crc_verified,
+            "signal_metrics": signal_metrics,
+            "echo_attenuation_db": estimate_echo_attenuation_db(
+                bytes(tracks[0]), bytes(tracks[1]), bytes(tracks[2])
+            ) if crc_verified else None,
+            "aec_frames": aec_frames,
+            "aec_process_us_average": round(total_us / aec_frames, 2) if aec_frames else None,
+            "aec_process_us_max": capture_final.get("aec_process_us_max"),
+            "aec_far_misses": capture_final.get("aec_far_misses"),
+            "aec_errors": capture_final.get("aec_errors"),
+            "dropped_blocks": capture_final.get("dropped_blocks"),
+            "tx_dropped_blocks": capture_final.get("tx_dropped_blocks"),
+            "speaker_underruns": speaker_final.get("underruns"),
+            "speaker_overflows": speaker_final.get("overflows"),
+        }
+
 
 hub = DeviceHub()
 tcp_server: asyncio.AbstractServer | None = None
@@ -602,6 +927,16 @@ async def get_recording(filename: str) -> FileResponse:
 async def play_speaker_tone(request: SpeakerToneRequest) -> dict[str, Any]:
     try:
         return await hub.play_tone(request)
+    except ConnectionError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except (RuntimeError, asyncio.TimeoutError, asyncio.IncompleteReadError) as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+
+@app.post("/api/aec/test")
+async def run_aec_test(request: AecTestRequest) -> dict[str, Any]:
+    try:
+        return await hub.aec_test(request)
     except ConnectionError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
     except (RuntimeError, asyncio.TimeoutError, asyncio.IncompleteReadError) as error:
