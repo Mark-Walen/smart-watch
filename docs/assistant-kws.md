@@ -1,6 +1,7 @@
 # Assistant keyword spotting
 
-The product wake phrase is **Hey Blue**.  Keyword spotting (KWS) runs locally;
+The supported product wake phrases are **Hey Blue**, **Hi Blue**,
+**小蓝，小蓝**, and **你好，小蓝**.  Keyword spotting (KWS) runs locally;
 audio must not be sent to the backend until the wake decision has been made.
 
 ## Current decision
@@ -37,15 +38,24 @@ clarified.
 
 ## Wake phrase model
 
-Treat `Hey Blue` as one phrase class, not independent `hey` and `blue`
-detectors.  A single phrase model learns timing and greatly reduces triggers
-from sentences that contain only one word.
+Use four independently scored phrase classes, all mapped to the same
+`assistant_wake` event:
+
+- `hey_blue`: Hey Blue
+- `hi_blue`: Hi Blue
+- `xiaolan_xiaolan`: 小蓝，小蓝
+- `nihao_xiaolan`: 你好，小蓝
+
+Treat each phrase as a whole.  Do not build independent `hey`/`blue` or
+`小蓝` detectors and join their decisions.  Whole-phrase classes learn timing,
+allow per-phrase thresholds and metrics, and reduce triggers from sentences
+that contain only part of a wake phrase.
 
 Start with a small int8 DS-CNN and a 16-kHz mono frontend:
 
 - 25-ms analysis window, 10-ms hop;
 - approximately 1.0 to 1.5 seconds of log-mel or MFCC context;
-- `hey_blue`, `unknown speech`, and `silence/noise` output classes;
+- the four wake phrases, `unknown speech`, and `silence/noise` output classes;
 - score smoothing, consecutive-hit confirmation, and a post-trigger cooldown;
 - a 1.5-second PCM pre-roll ring so the command following the wake phrase is
   not clipped.
@@ -55,6 +65,29 @@ users.  Synthetic speech is acceptable for bootstrapping only.  The validation
 set must contain real voices, watch microphones, distance, room reverberation,
 music/TV, and hard negatives including `hey`, `blue`, `hey you`, and similar
 names.  Speaker identities must not overlap between training and validation.
+
+### Dataset capture
+
+The PAN FastAPI backend exposes `POST /api/kws/captures`.  It records a labelled
+clip through the existing authenticated watch connection and stores a WAV plus
+JSON sidecar under:
+
+```text
+recordings/kws/<split>/<phrase_class>/<speaker_id>/
+```
+
+Example request:
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/kws/captures `
+  -ContentType application/json `
+  -Body '{"phrase":"hey_blue","speaker_id":"vincent","split":"train","condition":"quiet","distance_cm":30}'
+```
+
+The default button-triggered capture leaves 500 ms after the button click and
+then records three seconds.  Speak the selected phrase once at a natural pace.
+Use `scripts/kws_dataset.py` to validate WAV format, summarize coverage, and
+reject speaker leakage across train, validation, and test splits.
 
 ## Runtime audio path
 

@@ -9,6 +9,7 @@ import binascii
 import contextlib
 import ctypes
 import hmac
+import json
 import math
 import os
 import struct
@@ -30,8 +31,16 @@ MAX_FRAME_BYTES = 2048
 SAMPLE_RATE_HZ = 16_000
 AEC_DIAG_SAMPLE_RATE_HZ = 8_000
 RECORDINGS_DIR = Path(__file__).resolve().parents[1] / "recordings" / "mic_pan"
+KWS_DATASET_DIR = Path(__file__).resolve().parents[1] / "recordings" / "kws"
 DEVICE_ID = os.environ.get("MIC_DEVICE_ID", "sf32-watch")
 DEVICE_TOKEN = os.environ.get("MIC_DEVICE_TOKEN", "")
+
+KWS_PHRASES = {
+    "hey_blue": "Hey Blue",
+    "hi_blue": "Hi Blue",
+    "xiaolan_xiaolan": "小蓝，小蓝",
+    "nihao_xiaolan": "你好，小蓝",
+}
 
 IMA_INDEX_TABLE = (-1, -1, -1, -1, 2, 4, 6, 8) * 2
 IMA_STEP_TABLE = (
@@ -266,6 +275,20 @@ class RecordRequest(BaseModel):
     button_trigger: bool = False
 
 
+class KwsCaptureRequest(BaseModel):
+    phrase: Literal[
+        "hey_blue", "hi_blue", "xiaolan_xiaolan", "nihao_xiaolan"
+    ]
+    speaker_id: str = Field(min_length=1, max_length=32, pattern=r"^[A-Za-z0-9_-]+$")
+    split: Literal["train", "validation", "test"] = "train"
+    condition: str = Field(
+        default="quiet", min_length=1, max_length=32, pattern=r"^[A-Za-z0-9_-]+$"
+    )
+    distance_cm: int = Field(default=30, ge=5, le=500)
+    duration_ms: int = Field(default=3_000, ge=1_000, le=5_000)
+    button_trigger: bool = True
+
+
 class SpeakerToneRequest(BaseModel):
     duration_ms: int = Field(default=3_000, ge=100, le=10_000, multiple_of=20)
     frequency_hz: int = Field(default=1_000, ge=100, le=4_000)
@@ -444,6 +467,83 @@ class DeviceHub:
                 "tx_dropped_blocks": final.get("tx_dropped_blocks"),
                 "timed_out": final.get("timed_out"),
             }
+
+    async def capture_kws(self, request: KwsCaptureRequest) -> dict[str, Any]:
+        result = await self.record(
+            RecordRequest(
+                duration_ms=request.duration_ms,
+                stream=True,
+                button_trigger=request.button_trigger,
+            )
+        )
+        source_name = result["filename"]
+        source = self.recordings[source_name]
+        request_id = int(result["id"])
+        relative_dir = Path(request.split) / request.phrase / request.speaker_id
+        destination_dir = KWS_DATASET_DIR / relative_dir
+        destination_dir.mkdir(parents=True, exist_ok=True)
+        stem = (
+            f"{request.phrase}-{request.speaker_id}-{request.condition}-"
+            f"{request.distance_cm}cm-{time.time_ns():x}-{request_id:08x}"
+        )
+        destination = destination_dir / f"{stem}.wav"
+        metadata_path = destination.with_suffix(".json")
+        source.replace(destination)
+        del self.recordings[source_name]
+        self.recordings[destination.name] = destination
+
+        metadata = {
+            "schema_version": 1,
+            "wake_event": "assistant_wake",
+            "phrase_class": request.phrase,
+            "phrase_text": KWS_PHRASES[request.phrase],
+            "speaker_id": request.speaker_id,
+            "split": request.split,
+            "condition": request.condition,
+            "distance_cm": request.distance_cm,
+            "sample_rate_hz": result["sample_rate_hz"],
+            "channels": result["channels"],
+            "sample_width_bytes": result["sample_width_bytes"],
+            "duration_ms": request.duration_ms,
+            "capture_id": request_id,
+            "wav": destination.name,
+            "captured_at_unix": int(time.time()),
+            "capture_metrics": {
+                key: result[key]
+                for key in (
+                    "bytes",
+                    "wire_bytes",
+                    "encoding",
+                    "crc32",
+                    "peak",
+                    "rms",
+                    "clip_count",
+                    "dropped_blocks",
+                    "tx_dropped_blocks",
+                    "timed_out",
+                )
+            },
+        }
+        metadata_path.write_text(
+            json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        result.update(
+            {
+                "filename": destination.name,
+                "download_url": f"/api/recordings/{destination.name}",
+                "metadata_file": metadata_path.name,
+                "dataset_path": relative_dir.as_posix(),
+                "wake_event": "assistant_wake",
+                "phrase_class": request.phrase,
+                "phrase_text": KWS_PHRASES[request.phrase],
+                "speaker_id": request.speaker_id,
+                "split": request.split,
+                "condition": request.condition,
+                "distance_cm": request.distance_cm,
+            }
+        )
+        return result
 
     async def play_tone(self, request: SpeakerToneRequest) -> dict[str, Any]:
         session = self.session
@@ -909,6 +1009,16 @@ async def health() -> dict[str, Any]:
 async def create_recording(request: RecordRequest) -> dict[str, Any]:
     try:
         return await hub.record(request)
+    except ConnectionError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except (RuntimeError, asyncio.TimeoutError, asyncio.IncompleteReadError) as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+
+@app.post("/api/kws/captures")
+async def create_kws_capture(request: KwsCaptureRequest) -> dict[str, Any]:
+    try:
+        return await hub.capture_kws(request)
     except ConnectionError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
     except (RuntimeError, asyncio.TimeoutError, asyncio.IncompleteReadError) as error:

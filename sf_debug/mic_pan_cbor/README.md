@@ -49,6 +49,23 @@ ssh -i "$env:USERPROFILE\.ssh\id_ed25519_jd_blue" `
 
 Then open `http://127.0.0.1:8000/docs`.
 
+Collect a labelled local-wake-word sample using one of `hey_blue`, `hi_blue`,
+`xiaolan_xiaolan`, or `nihao_xiaolan`:
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/kws/captures `
+  -ContentType application/json `
+  -Body '{"phrase":"hey_blue","speaker_id":"vincent","split":"train","condition":"quiet","distance_cm":30}'
+```
+
+The endpoint uses button-triggered three-second capture by default and writes a
+16-kHz mono WAV plus a JSON sidecar under `recordings/kws`.  Validate dataset
+format, class counts, and speaker-disjoint splits with:
+
+```powershell
+python scripts/kws_dataset.py
+```
+
 Start a five-second recording after `/health` reports `watch_connected: true`:
 
 ```powershell
