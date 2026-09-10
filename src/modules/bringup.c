@@ -11,7 +11,6 @@
 #include <zephyr/input/input.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
-#include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/util.h>
 #include <zephyr/dt-bindings/input/input-event-codes.h>
 
@@ -19,7 +18,7 @@ LOG_MODULE_REGISTER(watch_bringup, LOG_LEVEL_INF);
 
 #define DISPLAY_WIDTH 410U
 #define DISPLAY_HEIGHT 502U
-#define DISPLAY_ROWS_PER_WRITE 10U
+#define DISPLAY_ROWS_PER_WRITE 101U
 #define MAX30102_I2C_ADDRESS 0x57U
 #define MAX30102_REG_REV_ID 0xfeU
 #define MAX30102_REG_PART_ID 0xffU
@@ -81,25 +80,11 @@ int watch_bringup_sensor_snapshot(void)
 		mag_ret != 0 ? mag_ret : light_ret;
 }
 
-static uint16_t test_color(uint16_t y)
-{
-	if (y < DISPLAY_HEIGHT / 5U) {
-		return 0xf800U;
-	}
-	if (y < DISPLAY_HEIGHT * 2U / 5U) {
-		return 0x07e0U;
-	}
-	if (y < DISPLAY_HEIGHT * 3U / 5U) {
-		return 0x001fU;
-	}
-	if (y < DISPLAY_HEIGHT * 4U / 5U) {
-		return 0xffffU;
-	}
-	return 0x0000U;
-}
-
 static int display_test_pattern(void)
 {
+	static const uint16_t band_y[] = {0U, 100U, 200U, 301U, 401U, DISPLAY_HEIGHT};
+	static const uint16_t band_color[] = {0xf800U, 0x07e0U, 0x001fU, 0xffffU,
+					      0x0000U};
 	struct display_buffer_descriptor desc = {
 		.pitch = DISPLAY_WIDTH,
 		.width = DISPLAY_WIDTH,
@@ -123,10 +108,12 @@ static int display_test_pattern(void)
 		return ret;
 	}
 
-	for (uint16_t y = 0; y < DISPLAY_HEIGHT; y += DISPLAY_ROWS_PER_WRITE) {
-		uint16_t rows = MIN(DISPLAY_ROWS_PER_WRITE, DISPLAY_HEIGHT - y);
+	for (size_t band = 0U; band < ARRAY_SIZE(band_color); band++) {
+		uint16_t y = band_y[band];
+		uint16_t rows = band_y[band + 1U] - y;
+
 		for (size_t i = 0; i < DISPLAY_WIDTH * rows; i++) {
-			display_buffer[i] = sys_cpu_to_be16(test_color(y + i / DISPLAY_WIDTH));
+			display_buffer[i] = band_color[band];
 		}
 		desc.height = rows;
 		desc.buf_size = DISPLAY_WIDTH * rows * sizeof(uint16_t);

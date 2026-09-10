@@ -20,13 +20,13 @@
 
 
 #define ROW_OFFSET  (0x00)
-#define COL_OFFSET  (0x00)
+#define COL_OFFSET  (0x16)
 
 /**
   * @brief CO5300 chip IDs
   */
 
-#define LCD_ID                  0x000000
+#define LCD_ID                  0x331100
 
 
 /**
@@ -34,6 +34,15 @@
   */
 #define  LCD_PIXEL_WIDTH    (410)
 #define  LCD_PIXEL_HEIGHT   (502)
+
+/* LCD_DRIVER_EXPORT takes the visible geometry from these board-wide SDK
+ * macros.  The nano board defaults describe SiFli's 390x450 CO5300 module,
+ * not the AM213Q410502LK used by this project.
+ */
+#undef LCD_HOR_RES_MAX
+#undef LCD_VER_RES_MAX
+#define LCD_HOR_RES_MAX LCD_PIXEL_WIDTH
+#define LCD_VER_RES_MAX LCD_PIXEL_HEIGHT
 
 /**
  *  @brief LCD_OrientationTypeDef
@@ -200,14 +209,14 @@ static void LCD_Drv_Init(LCDC_HandleTypeDef *hlcdc)
     LCD_WriteReg(hlcdc, 0x63, parameter, 1);
 
     parameter[0] = 0x00;
-    parameter[1] = 0x00;
+    parameter[1] = 0x16;
     parameter[2] = 0x01;
-    parameter[3] = 0xBF;
+    parameter[3] = 0xAF;
     LCD_WriteReg(hlcdc, 0x2A, parameter, 4);
     parameter[0] = 0x00;
     parameter[1] = 0x00;
     parameter[2] = 0x01;
-    parameter[3] = 0x6F;
+    parameter[3] = 0xF5;
     LCD_WriteReg(hlcdc, 0x2B, parameter, 4);
 
     LCD_WriteReg(hlcdc, 0x29, (uint8_t *)NULL, 0);

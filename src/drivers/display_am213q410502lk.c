@@ -8,6 +8,7 @@
 
 #include <errno.h>
 #include <string.h>
+#include <zephyr/cache.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/clock_control/sf32lb.h>
 #include <zephyr/drivers/display.h>
@@ -16,6 +17,7 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/sys_io.h>
 
+#include <bf0_hal.h>
 #include <register.h>
 
 LOG_MODULE_REGISTER(am213q410502lk, CONFIG_DISPLAY_LOG_LEVEL);
@@ -27,13 +29,8 @@ LOG_MODULE_REGISTER(am213q410502lk, CONFIG_DISPLAY_LOG_LEVEL);
 #define CO5300_WRITE_CMD  0x02U
 #define CO5300_WRITE_DATA 0x32U
 
-#define LCDC_SETTING    offsetof(LCD_IF_TypeDef, SETTING)
 #define LCD_CONF        offsetof(LCD_IF_TypeDef, LCD_CONF)
 #define LCD_IF_CONF     offsetof(LCD_IF_TypeDef, LCD_IF_CONF)
-#define LCD_WR          offsetof(LCD_IF_TypeDef, LCD_WR)
-#define LCD_SINGLE      offsetof(LCD_IF_TypeDef, LCD_SINGLE)
-#define LCD_SPI_IF_CONF offsetof(LCD_IF_TypeDef, SPI_IF_CONF)
-#define LCD_STATUS      offsetof(LCD_IF_TypeDef, STATUS)
 
 struct am213_config {
 	uintptr_t base;
@@ -43,7 +40,9 @@ struct am213_config {
 
 struct am213_data {
 	struct k_mutex lock;
+	LCDC_HandleTypeDef hlcdc;
 	bool blanked;
+	uint16_t diagnostic_writes;
 };
 
 struct panel_init_cmd {
@@ -55,87 +54,28 @@ struct panel_init_cmd {
 
 static const struct panel_init_cmd panel_init[] = {
 	{0xFE, 1, 0, {0x00}},
+	{0x11, 0, 120, {0}},
+	{0xFE, 1, 0, {0x00}},
 	{0xC4, 1, 0, {0x80}},
 	{0x3A, 1, 0, {0x55}},
-	{0x35, 1, 0, {0x00}},
 	{0x53, 1, 0, {0x20}},
-	{0x51, 1, 0, {0xFF}},
 	{0x63, 1, 0, {0xFF}},
 	{0x2A, 4, 0, {0x00, 0x16, 0x01, 0xAF}},
 	{0x2B, 4, 0, {0x00, 0x00, 0x01, 0xF5}},
-	{0x11, 0, 60, {0}},
-	{0x29, 0, 0, {0}},
+	{0x29, 0, 60, {0}},
+	{0x51, 1, 0, {0xFF}},
+	{0x58, 1, 10, {0x07}},
 };
 
-static inline void wait_lcdc(const struct am213_config *config)
-{
-	while (sys_test_bit(config->base + LCD_SINGLE, LCD_IF_LCD_SINGLE_LCD_BUSY_Pos) ||
-	       sys_test_bit(config->base + LCD_STATUS, LCD_IF_STATUS_LCD_BUSY_Pos)) {
-	}
-}
-
-static inline void set_sequence_end(const struct am213_config *config, bool end)
-{
-	wait_lcdc(config);
-	if (end) {
-		sys_set_bit(config->base + LCD_SPI_IF_CONF,
-			    LCD_IF_SPI_IF_CONF_SPI_CS_AUTO_DIS_Pos);
-	} else {
-		sys_clear_bit(config->base + LCD_SPI_IF_CONF,
-			      LCD_IF_SPI_IF_CONF_SPI_CS_AUTO_DIS_Pos);
-	}
-}
-
-static void write_qspi(const struct am213_config *config, uint32_t address,
-		       const uint8_t *data, size_t length)
-{
-	uint32_t spi_conf;
-
-	wait_lcdc(config);
-	set_sequence_end(config, length == 0U);
-
-	spi_conf = sys_read32(config->base + LCD_SPI_IF_CONF);
-	spi_conf &= ~(LCD_IF_SPI_IF_CONF_RD_LEN_Msk |
-		      LCD_IF_SPI_IF_CONF_SPI_RD_MODE_Msk |
-		      LCD_IF_SPI_IF_CONF_WR_LEN_Msk);
-	spi_conf |= FIELD_PREP(LCD_IF_SPI_IF_CONF_WR_LEN_Msk, 3U);
-	sys_write32(spi_conf, config->base + LCD_SPI_IF_CONF);
-	sys_write32(address, config->base + LCD_WR);
-	/* The 32-bit QSPI opcode/command is the address phase, not pixel data. */
-	sys_write32(LCD_IF_LCD_SINGLE_WR_TRIG, config->base + LCD_SINGLE);
-
-	while (length > 0U) {
-		uint32_t value = 0U;
-		uint32_t count = MIN(length, 4U);
-
-		for (uint32_t i = 0U; i < count; i++) {
-			value = (value << 8) | *data++;
-		}
-		length -= count;
-
-		wait_lcdc(config);
-		set_sequence_end(config, length == 0U);
-		spi_conf = sys_read32(config->base + LCD_SPI_IF_CONF);
-		spi_conf &= ~LCD_IF_SPI_IF_CONF_WR_LEN_Msk;
-		spi_conf |= FIELD_PREP(LCD_IF_SPI_IF_CONF_WR_LEN_Msk, count - 1U);
-		sys_write32(spi_conf, config->base + LCD_SPI_IF_CONF);
-		sys_write32(value, config->base + LCD_WR);
-		sys_write32(LCD_IF_LCD_SINGLE_WR_TRIG | LCD_IF_LCD_SINGLE_TYPE,
-			    config->base + LCD_SINGLE);
-	}
-
-	wait_lcdc(config);
-}
-
-static void write_command(const struct am213_config *config, uint8_t command,
-			  const uint8_t *data, size_t length)
+static void write_command(struct am213_data *data, uint8_t command,
+			  const uint8_t *payload, size_t length)
 {
 	uint32_t address = (CO5300_WRITE_CMD << 24) | ((uint32_t)command << 8);
 
-	write_qspi(config, address, data, length);
+	HAL_LCDC_WriteU32Reg(&data->hlcdc, address, (uint8_t *)payload, length);
 }
 
-static int set_window(const struct am213_config *config, uint16_t x, uint16_t y,
+static int set_window(struct am213_data *data, uint16_t x, uint16_t y,
 		      uint16_t width, uint16_t height)
 {
 	uint16_t x0 = x + PANEL_X_OFFSET;
@@ -144,18 +84,17 @@ static int set_window(const struct am213_config *config, uint16_t x, uint16_t y,
 	uint8_t column[] = {x0 >> 8, x0, x1 >> 8, x1};
 	uint8_t row[] = {y >> 8, y, y1 >> 8, y1};
 
-	write_command(config, 0x2A, column, sizeof(column));
-	write_command(config, 0x2B, row, sizeof(row));
+	write_command(data, 0x2A, column, sizeof(column));
+	write_command(data, 0x2B, row, sizeof(row));
 	return 0;
 }
 
 static int am213_blanking_on(const struct device *dev)
 {
-	const struct am213_config *config = dev->config;
 	struct am213_data *data = dev->data;
 
 	k_mutex_lock(&data->lock, K_FOREVER);
-	write_command(config, 0x28, NULL, 0U);
+	write_command(data, 0x28, NULL, 0U);
 	data->blanked = true;
 	k_mutex_unlock(&data->lock);
 	return 0;
@@ -163,11 +102,10 @@ static int am213_blanking_on(const struct device *dev)
 
 static int am213_blanking_off(const struct device *dev)
 {
-	const struct am213_config *config = dev->config;
 	struct am213_data *data = dev->data;
 
 	k_mutex_lock(&data->lock, K_FOREVER);
-	write_command(config, 0x29, NULL, 0U);
+	write_command(data, 0x29, NULL, 0U);
 	data->blanked = false;
 	k_mutex_unlock(&data->lock);
 	return 0;
@@ -176,11 +114,10 @@ static int am213_blanking_off(const struct device *dev)
 static int am213_write(const struct device *dev, const uint16_t x, const uint16_t y,
 		       const struct display_buffer_descriptor *desc, const void *buf)
 {
-	const struct am213_config *config = dev->config;
 	struct am213_data *data = dev->data;
 	const uint8_t *pixels = buf;
 	uint32_t address = (CO5300_WRITE_DATA << 24) | (0x2CU << 8);
-	size_t row_bytes;
+	HAL_StatusTypeDef hal_ret;
 
 	if (buf == NULL || desc->width == 0U || desc->height == 0U ||
 	    desc->pitch < desc->width || x + desc->width > PANEL_WIDTH ||
@@ -188,24 +125,47 @@ static int am213_write(const struct device *dev, const uint16_t x, const uint16_
 		return -EINVAL;
 	}
 
-	row_bytes = desc->width * sizeof(uint16_t);
 	if (desc->buf_size < desc->pitch * desc->height * sizeof(uint16_t)) {
 		return -EINVAL;
 	}
 
+	if (data->diagnostic_writes < 4U ||
+	    (data->diagnostic_writes >= 50U && data->diagnostic_writes < 66U)) {
+		const uint8_t *sample = buf;
+
+		LOG_INF("write[%u]: (%u,%u) %ux%u pitch=%u bytes=%u data=%02x %02x %02x %02x",
+			data->diagnostic_writes, x, y, desc->width, desc->height, desc->pitch,
+			(uint32_t)desc->buf_size, sample[0], sample[1], sample[2], sample[3]);
+	}
+	data->diagnostic_writes++;
+
 	k_mutex_lock(&data->lock, K_FOREVER);
-	if (desc->pitch == desc->width) {
-		set_window(config, x, y, desc->width, desc->height);
-		write_qspi(config, address, pixels, row_bytes * desc->height);
-	} else {
-		for (uint16_t row = 0U; row < desc->height; row++) {
-			set_window(config, x, y + row, desc->width, 1U);
-			write_qspi(config, address, pixels, row_bytes);
-			pixels += desc->pitch * sizeof(uint16_t);
+	/* LCDC fetches pixels using DMA, so make CPU writes visible first. */
+	(void)sys_cache_data_flush_range((void *)buf,
+					 desc->pitch * desc->height * sizeof(uint16_t));
+	set_window(data, x, y, desc->width, desc->height);
+	hal_ret = HAL_LCDC_SetROIArea(&data->hlcdc, x, y,
+				       x + desc->width - 1U, y + desc->height - 1U);
+	if (hal_ret == HAL_OK) {
+		if (desc->pitch == desc->width) {
+			hal_ret = HAL_LCDC_LayerSetData(&data->hlcdc, HAL_LCDC_LAYER_DEFAULT,
+						     (uint8_t *)pixels, x, y,
+						     x + desc->width - 1U,
+						     y + desc->height - 1U);
+		} else {
+			hal_ret = HAL_LCDC_LayerSetDataExt(&data->hlcdc,
+						    HAL_LCDC_LAYER_DEFAULT,
+						    (uint8_t *)pixels, x, y,
+						    x + desc->width - 1U,
+						    y + desc->height - 1U,
+						    desc->pitch);
 		}
 	}
+	if (hal_ret == HAL_OK) {
+		hal_ret = HAL_LCDC_SendLayerData2Reg(&data->hlcdc, address, 4U);
+	}
 	k_mutex_unlock(&data->lock);
-	return 0;
+	return hal_ret == HAL_OK ? 0 : -EIO;
 }
 
 static void am213_get_capabilities(const struct device *dev,
@@ -238,10 +198,6 @@ static int am213_init(const struct device *dev)
 {
 	const struct am213_config *config = dev->config;
 	struct am213_data *data = dev->data;
-	uint32_t spi_conf;
-	uint32_t lcd_conf;
-	uint32_t lcdc_hz;
-	uint32_t divider;
 	int ret;
 
 	if (!sf32lb_clock_is_ready_dt(&config->clock)) {
@@ -255,36 +211,33 @@ static int am213_init(const struct device *dev)
 	if (ret < 0) {
 		return ret;
 	}
-	ret = sf32lb_clock_control_get_rate_dt(&config->clock, &lcdc_hz);
-	if (ret < 0) {
-		return ret;
+	k_mutex_init(&data->lock);
+	memset(&data->hlcdc, 0, sizeof(data->hlcdc));
+	data->hlcdc.Instance = (LCD_IF_TypeDef *)config->base;
+	data->hlcdc.Init.lcd_itf = LCDC_INTF_SPI_DCX_4DATA;
+	data->hlcdc.Init.freq = PANEL_QSPI_HZ;
+	data->hlcdc.Init.color_mode = LCDC_PIXEL_FORMAT_RGB565;
+	data->hlcdc.Init.cfg.spi.dummy_clock = 0U;
+	data->hlcdc.Init.cfg.spi.syn_mode = HAL_LCDC_SYNC_DISABLE;
+	data->hlcdc.Init.cfg.spi.vsyn_polarity = 1U;
+	data->hlcdc.Init.cfg.spi.vsyn_delay_us = 0U;
+	data->hlcdc.Init.cfg.spi.hsyn_num = 0U;
+	if (HAL_LCDC_Init(&data->hlcdc) != HAL_OK ||
+	    HAL_LCDC_LayerSetFormat(&data->hlcdc, HAL_LCDC_LAYER_DEFAULT,
+				    LCDC_PIXEL_FORMAT_RGB565) != HAL_OK) {
+		return -EIO;
 	}
 
-	k_mutex_init(&data->lock);
-	sys_set_bit(config->base + LCDC_SETTING, LCD_IF_SETTING_AUTO_GATE_EN_Pos);
-
-	lcd_conf = sys_read32(config->base + LCD_CONF);
-	lcd_conf &= ~(LCD_IF_LCD_CONF_LCD_INTF_SEL_Msk | LCD_IF_LCD_CONF_TARGET_LCD_Msk);
-	lcd_conf |= FIELD_PREP(LCD_IF_LCD_CONF_LCD_INTF_SEL_Msk, 1U);
-	sys_write32(lcd_conf, config->base + LCD_CONF);
-
-	divider = DIV_ROUND_UP(lcdc_hz, PANEL_QSPI_HZ);
-	divider = CLAMP(divider, 2U, 0xFFU);
-	spi_conf = LCD_IF_SPI_IF_CONF_SPI_CS_AUTO_DIS |
-		   LCD_IF_SPI_IF_CONF_SPI_CLK_AUTO_DIS |
-		   LCD_IF_SPI_IF_CONF_SPI_CS_NO_IDLE |
-		   LCD_IF_SPI_IF_CONF_3LINE_4_DATA_LINE |
-		   LCD_IF_SPI_IF_CONF_SPI_CLK_INIT |
-		   FIELD_PREP(LCD_IF_SPI_IF_CONF_CLK_DIV_Msk, divider);
-	sys_write32(spi_conf, config->base + LCD_SPI_IF_CONF);
-
+	/* Match the known-good SiFli BSP_LCD_Reset(1, 0, 1) pulse on PA00. */
+	sys_set_bit(config->base + LCD_IF_CONF, LCD_IF_LCD_IF_CONF_LCD_RSTB_Pos);
+	k_msleep(10);
 	sys_clear_bit(config->base + LCD_IF_CONF, LCD_IF_LCD_IF_CONF_LCD_RSTB_Pos);
 	k_msleep(10);
 	sys_set_bit(config->base + LCD_IF_CONF, LCD_IF_LCD_IF_CONF_LCD_RSTB_Pos);
-	k_msleep(150);
+	k_msleep(50);
 
 	for (size_t i = 0U; i < ARRAY_SIZE(panel_init); i++) {
-		write_command(config, panel_init[i].command, panel_init[i].data,
+		write_command(data, panel_init[i].command, panel_init[i].data,
 			      panel_init[i].length);
 		if (panel_init[i].delay_ms != 0U) {
 			k_msleep(panel_init[i].delay_ms);

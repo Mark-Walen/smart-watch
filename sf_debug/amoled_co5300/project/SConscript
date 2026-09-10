@@ -5,9 +5,12 @@ cwd = GetCurrentDir()
 objs = []
 
 Import('SIFLI_SDK')
-objs.extend(SConscript(os.path.join(SIFLI_SDK, 'SConscript'),
-                       variant_dir='sifli_sdk', duplicate=0))
+# Keep the panel-specific driver before the SDK's generic CO5300 driver in
+# LcdDriverDescTab. Both report ID 0x331100, so registration order decides
+# which geometry and initialization sequence is used.
 objs.extend(SConscript(cwd + '/../src/SConscript',
                        variant_dir='src', duplicate=0))
+objs.extend(SConscript(os.path.join(SIFLI_SDK, 'SConscript'),
+                       variant_dir='sifli_sdk', duplicate=0))
 
 Return('objs')
